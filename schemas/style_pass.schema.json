@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "description": "One or two sentences that make an image model paint in the named style: medium, rendering, palette and light. No subject, no story and no framing."
+    }
+  },
+  "required": ["text"],
+  "additionalProperties": false
+}

@@ -10,10 +10,6 @@ A record with an `appearance` line is a character in a second appearance that th
 
 A record that lists `other appearances` is the character's everyday portrait. Leave out of it what belongs to those appearances, also where a fact mentions it.
 
-## `style`
-
-One or two sentences that set the look of every picture in this serial's bible: the medium, the rendering, the palette and the light. Choose a style that suits the story's genre, period and tone and that serves portraits and places alike, such as "Painterly fantasy concept art with visible brushwork, muted earth colours and soft directional light." When the input names the style in use, repeat it word for word.
-
 ## `prompt` for a character
 
 Three to five sentences that describe one person from the waist up, in this order: what they are (sex, age in years, build, and species when they are not human), then face, hair, eyes and skin, then what they wear and carry, then expression and bearing.
@@ -31,6 +27,6 @@ Three to five sentences that describe one view of the place as a visitor first s
 
 ## Both
 
-Do not name a medium, a style, a camera or a framing in a `prompt`. The pipeline puts the style and the framing in front of your words. Do not ask for text, lettering or a caption in the picture.
+Do not name a medium, a style, a camera or a framing in a `prompt`. The pipeline puts the style and the framing in front of your words, and it paints one description in more than one style. Do not ask for text, lettering or a caption in the picture.
 
 Return the JSON object only, with one entry per record and the ids exactly as given.

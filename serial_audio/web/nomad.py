@@ -366,6 +366,39 @@ def _look_conflict(job: dict, other: dict) -> bool:
     return False
 
 
+def _writes_styles(job: dict) -> bool:
+    """Whether a job has a write of the library's styles file ahead of it: a style job, unless its meta says
+    under "own" that it works on one serial's own text, and a draw that makes a style or sets a style's text, as
+    its meta says under "styles", until its first stage has ended."""
+    meta = job.get("meta") or {}
+    if job["kind"] == "style":
+        return not meta.get("own")
+    n = job.get("nomad")
+    return job["kind"] == "draw" and bool(meta.get("styles")) and not (n.get("stage") if isinstance(n, dict) else 0)
+
+
+def _style_conflict(job: dict, other: dict) -> bool:
+    """Whether two jobs wait for each other over the library's styles, whatever their serials.
+
+    job, other: as conflicts takes them, of one serial or of two.
+    Returns True for a job that renames a style beside a draw, an image pick or another style job, because the
+    rename moves the folders they write to. True for two jobs that both have a write of the styles file ahead
+    of them (_writes_styles), because each writes the file whole. Any other pair doesn't wait for the styles: a
+    draw that only reads them has its copy with its bundle, and a serial's own text of a style is that serial's
+    file.
+    """
+    kinds = {job["kind"], other["kind"]}
+    if any(j["kind"] == "style" and (j.get("meta") or {}).get("rename") for j in (job, other)):
+        return kinds <= {"style", "draw", "pick-image"}
+    return _writes_styles(job) and _writes_styles(other)
+
+
+def _over_styles(job: dict, other: dict) -> bool:
+    """Whether two jobs that wait for each other do so over the library's styles, and not over a serial's files."""
+    return job.get("slug") != other.get("slug") or any(
+        j["kind"] == "style" and not (j.get("meta") or {}).get("own") for j in (job, other))
+
+
 def drew_nothing(job: dict, log: str) -> bool:
     """Whether the stage of a draw that just ended found nothing to draw, so its later stages have no work.
 
@@ -388,8 +421,11 @@ def conflicts(job: dict, other: dict) -> bool:
     each other only on a chapter that both work on, and one of them that names no chapter counts as working on
     every chapter. A screenplay never waits for a NO_SCRIPT_INPUT job. A VOICE_READERS job doesn't wait for a cast
     whose meta names a from_chapter after every chapter of the job. A pair with a LOOK_KINDS job waits as
-    _look_conflict says. Raises KeyError on a record without kind.
+    _look_conflict says. Also True, whatever the serials, for a pair that _style_conflict names. Raises KeyError
+    on a record without kind.
     """
+    if _style_conflict(job, other):
+        return True
     slug, chapters = _touches(job)
     slug_other, chapters_other = _touches(other)
     if not slug or slug != slug_other:
@@ -793,7 +829,7 @@ class NomadJobManager(JobManager):
             total = self._stage_seconds(job, st, node) - (PRE_STEP if began and st["class"] == "llm" else 0.0)
             spent = max(0.0, now - began) if began else 0.0
             p["eta"] = max(total - spent, OVERRUN_SHARE * total)
-            if p.get("fraction") is None and began:
+            if p.get("fraction") is None and began and spent + p["eta"] > 0:
                 p["fraction"] = spent / (spent + p["eta"])
         ahead = sum(self._stage_best(job, later) for later in n["stages"][n["stage"] + 1:])
         if ahead and p.get("eta") is not None:
@@ -1230,9 +1266,12 @@ class NomadJobManager(JobManager):
                         and (job.get("backlog") or not j.get("backlog") or between_stages(j))
                         and not deps.leans_on(j, job, self.jobs)), None)
         if earlier:
-            return f"waiting for {earlier['title']}, queued ahead of it on the same serial"
+            return f"waiting for {earlier['title']}, queued ahead of it" + (
+                ", which works with the library's styles" if _over_styles(job, earlier) else " on the same serial")
         for other in running:
             if conflicts(job, other):
+                if _over_styles(job, other):
+                    return f"waiting for {other['title']}, which works with the library's styles"
                 if job["kind"] in LOOK_KINDS and other["kind"] in LOOK_KINDS:
                     return f"waiting for {other['title']}, which writes the same looks or images"
                 wide = ((_touches(other)[1] is None or _touches(job)[1] is None)

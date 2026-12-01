@@ -854,7 +854,8 @@ def run_job(app_url: str, job: str, key: str, work: Path, node: str, held: Held)
 
     # Result
     changed = exchange.changes(folder, info.get("manifest") or {})
-    log.line(f"[worker] {'stopped' if cancelled else f'exit {code}'}, {len(changed)} file(s) to send back")
+    shared = exchange.shared_changes(folder.parent, info.get("shared") or {})
+    log.line(f"[worker] {'stopped' if cancelled else f'exit {code}'}, {len(changed) + len(shared)} file(s) to send back")
     sync = bool(info.get("sync"))
     sent = send_media(app, media_files(folder, None if sync else changed), log, stop if sync else None)
     if sync:
@@ -871,7 +872,8 @@ def run_job(app_url: str, job: str, key: str, work: Path, node: str, held: Held)
             break
         time.sleep(5)
     data = exchange.build_result(folder, {"job": job, "stage": info.get("stage") or 0, "exit_code": code,
-                                          "cancelled": cancelled, "node": node, "finished": now_iso()}, changed)
+                                          "cancelled": cancelled, "node": node, "finished": now_iso()}, changed,
+                                 shared=shared)
     report = send_result(app, data, log, held.code if more and not stop.is_set() else None,
                          lambda: held.end_kept(log, "while the app doesn't answer"))
     following = report.get("next") if isinstance(report, dict) and isinstance(report.get("next"), dict) else None

@@ -61,11 +61,26 @@ def _say_options(job: dict, args: list) -> list[dict]:
             {"class": "breeze", "args": args[:cut] + ["--render-only"] + args[cut:], "label": "takes"}]
 
 
+def _style_ready(job: dict, args: list) -> bool:
+    """Whether the style a draw paints in has its text now, in the library's list or among the draw's arguments.
+    True when the list can't be read."""
+    if any(a.startswith("--style-text=") for a in args):
+        return True
+    try:
+        from .. import images
+        styles = images.load_styles()
+        named = (job.get("meta") or {}).get("style")
+        return (named or images.first_style(job.get("slug") or "", styles)) in styles
+    except Exception:
+        return True
+
+
 def _draw(job: dict, args: list) -> list[dict]:
     if "--dry-run" in args:
         return [{"class": "llm", "args": args}]
     images = [a for a in args if a != "--redo-brief"] + ["--briefed"]
-    if any(a.startswith("--prompt=") for a in args):
+    # the stage that paints asks no LLM, so a style that still needs its text keeps the Claude stage
+    if any(a.startswith("--prompt=") for a in args) and _style_ready(job, args):
         return [{"class": "comfyui", "args": images}]
     return [{"class": "llm", "args": args + ["--dry-run"], "label": "descriptions"},
             {"class": "comfyui", "args": images, "label": "images"}]
@@ -117,6 +132,7 @@ KINDS: dict[str, Kind] = {
     "draw": Kind(heavy=True, starts_comfy=True, look=True, no_chapter_input=True, marker="images/{slug}/",
                  stages=_draw),
     "pick-image": Kind(look=True, no_chapter_input=True),
+    "style": Kind(look=True, no_chapter_input=True),
     "pick-voice": Kind(serial_wide=True, config_writer=True, no_script_input=True),
     "say-as": Kind(serial_wide=True, config_writer=True),
     "say-options": Kind(heavy=True, render_neutral=True, serial_wide=True, config_writer=True, no_chapter_input=True,
@@ -149,7 +165,8 @@ def stages(job: dict) -> list[dict] | None:
     a Claude node and then said on a breeze node, and a job that only says options, again or with one spelling
     added, is the breeze stage alone. A take check runs on any breeze node, and picking a voice runs on the app's
     machine, from the media mirror. A draw writes its descriptions on a Claude node and paints on a ComfyUI node,
-    which asks no LLM, and a draw from a description that came with the job is the ComfyUI stage alone.
+    which asks no LLM, and a draw from a description that came with the job is the ComfyUI stage alone, unless
+    its style still needs a text from the style pass. A style job runs on the app's machine.
     """
     name, args = job["kind"], list(job["args"])
     kind = KINDS.get(name)

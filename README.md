@@ -12,7 +12,9 @@ library/<slug>/bible/characters.yaml     id -> character (aliases, facts by chap
 library/<slug>/bible/pronunciations.yaml term -> respelling
 library/<slug>/bible/looks.yaml          character id -> the visual details the text gave, by chapter, each with its passage
 library/<slug>/bible/settings.yaml       id -> setting (name, aliases, description, chapters with a scene there, look)
-library/<slug>/images/                   the bible's images: the styles and the descriptions, and under each style's name one record per character or setting with its candidates
+library/_styles.yaml                     the image styles of the whole library: name -> the text that goes in front of a description
+library/<slug>/images/                   the bible's images: the descriptions, and under each style's name one record per character or setting with its candidates
+library/<slug>/images/_styles.yaml       the serial's own texts of the library's styles, each in place of the library's text
 library/<slug>/voices/                   designed voices: brief, clip (wav), encoded Drama 3 voice
 library/<slug>/chapters/0001/text.md     cleaned chapter text
 library/<slug>/chapters/0001/chapter.yaml status, characters present, pass provenance
@@ -52,8 +54,12 @@ python -m serial_audio.cli measure-takes <slug> <chapters> [--stored] [--json]  
 python -m serial_audio.cli backlog <slug> [chapters] [--all] [--json]   # the chapters a render would change, read-only
 python -m serial_audio.cli say-options <slug> <term> [--dry-run | --render-only | --add <spelling>]   # respellings of a term, each said in a line of the script and screened in seven more. It doesn't file any
 python -m serial_audio.cli look-pass <slug> <1|1-5|all> [--redo]   # what the characters and places of each chapter look like, into bible/looks.yaml and bible/settings.yaml
-python -m serial_audio.cli draw <slug> [--characters a,b] [--settings x,y] [--candidates 2] [--redraw] [--prompt "..."] [--style name] [--style-text "..."] [--image-model qwen21|krea2] [--dry-run]   # an image for each character and setting that needs one
+python -m serial_audio.cli draw <slug> [--characters a,b] [--settings x,y] [--candidates 2] [--redraw] [--prompt "..."] [--style name] [--style-text "..."] [--style-own|--style-shared] [--image-model qwen21|krea2] [--dry-run]   # an image for each character and setting that needs one
 python -m serial_audio.cli pick-image <slug> <characters/id|settings/id> [--seed N] [--style name]   # after looking: file another candidate / approve
+python -m serial_audio.cli style <name> --text "..."                      # give one of the library's image styles its text, or make the style
+python -m serial_audio.cli style <name> --text "..." --serial <slug>      # give one serial its own text of a style, in place of the library's
+python -m serial_audio.cli style <name> --shared --serial <slug>          # the serial paints with the library's text again
+python -m serial_audio.cli style <name> --rename <new> [--serial <slug>]  # rename a style in every serial, or move one serial's images to another style
 python -m serial_audio.cli images <slug> [-v]            # the bible's images, and how far the look pass has read
 python -m serial_audio.cli prune-media [--days 7] [--dry-run]   # on the app's machine: remove the media mirror's files that no serial names
 ```
@@ -166,8 +172,13 @@ is replaced. A replaced chapter that has a character pass, a script or audio fro
 dialog and its redo boxes. The browser remembers the box.
 The bible page shows what each character looks like and its image. A bar at the top says how many chapters the look
 pass has read and has a button that queues a `look-pass` job for the rest. It also says how many main characters
-and common settings have no image, and Draw them queues a `draw` job for them. A serial with two image styles
-or more has a Style switch there, and the page shows, draws and picks the images of the style that is switched on.
+and common settings have no image, and Draw them queues a `draw` job for them. The image styles belong to the
+library, so the Draw dialog of every serial offers all of them, also in a serial that has no image yet, and a new
+style needs only its name. A change to a style's text in the dialog is for every serial, unless the box under the
+text is ticked: the text is then that serial's own, and the other serials keep the library's. A serial that has
+its own text shows the box ticked, and a draw with the box cleared has it paint with the library's text again. A
+serial with images in two styles or more has a Style switch there, and the page shows, draws and picks the images
+of the style that is switched on.
 The dialog of Draw them has a box for background work, ticked by default: the draw then starts when the queue is
 empty and gives the laptop to any other job, and goes on afterwards with the subjects it has not painted. A character's row
 has its image, the candidates with Use this and Approve, which queue a quick `pick-image` job, its look details by
@@ -397,12 +408,25 @@ checks it again.
    An image pass writes a description of each from its bible entry, with the facts the character pass kept, and
    its look details, so a character is drawn before any look pass has read its chapters. A second appearance is a
    subject of its own with the id `<character>--<appearance>`, such as `simon--overlord-armor`, and its
-   description is the character in that appearance. A serial has one image style or more. A style has a
-   name, such as `film`, and a text that goes in front of every description, and a subject has an image of its
-   own in each style, from the one description. `--style` names the style a draw paints in, and without it the
-   draw paints in the serial's first. A name the serial doesn't have makes a new style. `--style-text` sets the
-   style's text from that draw on, and the images that exist keep theirs until they are drawn again. For a style
-   without a text, the image pass chooses one. The Draw dialog has both fields. ComfyUI then paints the candidates, 2 by
+   description is the character in that appearance. The library has one list of image styles,
+   `library/_styles.yaml`, and every serial paints in them. A style has a name, such as `film`, and a text that
+   goes in front of every description, and a subject has an image of its own in each style it was drawn in, from
+   the one description. `--style` names the style a draw paints in. Without it the draw paints in the first of
+   the library's styles that the serial has an image in, else in the library's first. A name the library doesn't
+   have makes a new style, and a style pass (`prompts/style_pass.system.md`) writes its text from the name
+   alone, so `film` gets a film still whatever the story. A style that the list lacks and the serial has images
+   in keeps the text of those images. `--style-text` sets the style's text from that draw
+   on, for every serial, and the images that exist keep theirs until they are drawn again. A serial can have
+   its own text of a style, in `images/_styles.yaml` of its folder, and it then paints with that text in place
+   of the library's: `--style-text` with `--style-own` sets it and leaves the library's text, `--style-shared`
+   takes it away, and so does a `--style-text` without `--style-own`, because a text for every serial is that
+   serial's too. A serial can't have its own text of a style the library doesn't have. The Draw dialog has
+   the fields and a box for the serial's own text. `style <name> --text` sets a text without a draw, and with
+   `--serial` a serial's own, and `style <name> --shared --serial <slug>` takes a serial's own text away.
+   `style <name> --rename <new>` renames a style in the list and moves every serial's images in it and own
+   text of it. With `--serial` it moves one serial's images to another style and leaves the list, and the
+   serial's own text goes along when the library has that style. A job that is queued with the old name
+   makes a style of that name again. ComfyUI then paints the candidates, 2 by
    default and one prompt each, from the style, a fixed framing for portraits or for places, and the description.
    A character is 896 by 1152 and a setting 1344 by 768, saved as WebP with a small copy for the lists. The model
    is Qwen Image 2.1, or Krea 2 turbo with `--image-model krea2` or `image_model` in `serial.yaml`. The prompts

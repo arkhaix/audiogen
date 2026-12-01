@@ -206,12 +206,33 @@ def _chapter_lines(slug: str, number: int) -> int | None:
 
 def to_draw(slug: str, style: str | None = None) -> int | None:
     """How many subjects a draw for everyone would take now in a style, or None when the serial's records can't
-    be read. style is the style's name, and None means the serial's first. Never raises."""
+    be read. style is the style's name, and None means images.first_style(). Never raises."""
     try:
         from .. import images, looks
         found = images.subjects(lib.load_bible(slug), looks.load_looks(slug), looks.load_settings(slug))
-        name = style or next(iter(images.load_briefs(slug)["styles"]), images.DEFAULT_STYLE_NAME)
+        name = style or images.first_style(slug)
         return len(images.plan(lib.load_serial(slug), found, set(images.records(slug, name)))["keys"])
+    except Exception:
+        return None
+
+
+def _restyles(slug: str, style: str | None, text: str | None, own: bool = False) -> str | None:
+    """What a draw does to the library's styles.
+
+    slug: the serial.
+    style: the name of the style the request names, or None.
+    text: the style's text, when the request has one.
+    own: the text is the serial's own, which is a file of the serial and not of the library.
+    Returns "sets" for a request with a text for every serial, "makes" when the library has no text for the
+    style, so the style pass writes one, and None for a draw that only reads the library's styles or when they
+    can't be read. Never raises.
+    """
+    if text and not own:
+        return "sets"
+    try:
+        from .. import images
+        styles = images.load_styles()
+        return None if (style or images.first_style(slug, styles)) in styles else "makes"
     except Exception:
         return None
 
@@ -367,10 +388,19 @@ def _build_draw(kind: str, p: dict, comfy_url: str, coming: dict | None) -> dict
     if note:
         args.append(f"--note={note}")
     style, style_text = _style(p), _text(p, "style_text", 600)
+    own, shared = bool(p.get("style_own")), bool(p.get("style_shared"))
+    if own and (shared or not style_text):
+        raise ValueError("a serial's own text of a style needs the text, and can't go with a return to the library's")
+    if own and _restyles(slug, style, None):
+        raise ValueError("the library has no text for the style yet, so a serial can't have its own text of it")
     if style:
         args += ["--style", style]
     if style_text:
         args.append(f"--style-text={style_text}")
+    if own:
+        args.append("--style-own")
+    if shared:
+        args.append("--style-shared")
     image_model = _choice(p, "image_model", set(IMAGE_MODELS), None)
     if image_model:
         args += ["--image-model", image_model]
@@ -382,10 +412,47 @@ def _build_draw(kind: str, p: dict, comfy_url: str, coming: dict | None) -> dict
     meta = {"characters": chars, "settings": places, "candidates": count, "dry_run": dry}
     if style:
         meta["style"] = style
+    restyles = _restyles(slug, style, style_text, own)
+    if restyles:
+        meta["styles"] = restyles
     if not named:
         meta["subjects"] = to_draw(slug, style)
     return {"args": args, "heavy": True, "gpu": not dry, "comfy": not dry,
             "title": f"{verb} · {who}" + (f" · {style}" if style else ""), "slug": slug, "meta": meta}
+
+
+def _build_style(kind: str, p: dict, comfy_url: str, coming: dict | None) -> dict:
+    from ..images import load_styles, style_name
+    name = style_name(_text(p, "name", 81))
+    text, new, shared = _text(p, "text", 600), _text(p, "rename", 81), bool(p.get("shared"))
+    if sum(map(bool, (text, new, shared))) != 1:
+        raise ValueError("a style job gives a style its text, renames it, or has a serial paint with the library's "
+                         "text again: send text, rename or shared")
+    slug = _slug(p) if p.get("slug") else None
+    if shared:
+        if not slug:
+            raise ValueError("name the serial that paints with the library's text again")
+        return {"args": ["style", name, "--shared", "--serial", slug], "heavy": False, "gpu": False, "comfy": False,
+                "title": f"Library's style text again · {name}", "slug": slug, "meta": {"style": name, "own": True}}
+    if text and slug:
+        try:
+            known = name in load_styles()
+        except Exception:
+            known = True
+        if not known:
+            raise ValueError(f"the library has no style {name}, so a serial can't have its own text of it")
+        return {"args": ["style", name, f"--text={text}", "--serial", slug], "heavy": False, "gpu": False,
+                "comfy": False, "title": f"Own style text · {name}", "slug": slug,
+                "meta": {"style": name, "own": True}}
+    if text:
+        return {"args": ["style", name, f"--text={text}"], "heavy": False, "gpu": False, "comfy": False,
+                "title": f"Style text · {name}", "slug": None, "meta": {"style": name}}
+    new = style_name(new)
+    if new == name:
+        raise ValueError(f"the style is {name} already")
+    args = ["style", name, "--rename", new] + (["--serial", slug] if slug else [])
+    return {"args": args, "heavy": False, "gpu": False, "comfy": False,
+            "title": f"Rename style · {name} to {new}", "slug": slug, "meta": {"style": name, "rename": new}}
 
 
 def _build_pick_image(kind: str, p: dict, comfy_url: str, coming: dict | None) -> dict:
@@ -556,7 +623,7 @@ def _build_prune_media(kind: str, p: dict, comfy_url: str, coming: dict | None) 
 BUILDERS = {"character-pass": _build_chapter_pass, "screenplay": _build_chapter_pass, "render": _build_render,
             "check-takes": _build_check_takes, "cast": _build_cast, "bios": _build_bios,
             "look-pass": _build_look_pass, "draw": _build_draw, "pick-image": _build_pick_image,
-            "pick-voice": _build_pick_voice, "say-as": _build_say_as, "say-options": _build_say_options,
+            "style": _build_style, "pick-voice": _build_pick_voice, "say-as": _build_say_as, "say-options": _build_say_options,
             "voice-effect": _build_voice_effect, "fetch": _build_fetch, "add-royalroad": _build_add_royalroad,
             "add-epub": _build_add_epub, "reset-bible": _build_reset_bible, "prune-media": _build_prune_media}
 
@@ -1695,6 +1762,13 @@ class JobManager:
             same = next((j for j in running if j.get("slug") == job.get("slug")), None)
             if same:
                 return f"waiting for {same['title']}, which reads serial.yaml"
+        if job["kind"] == "style":
+            # a draw on this machine works in the library itself, with the styles and the folders as they are
+            draw = next((j for j in running if j["kind"] == "draw"), None)
+            if draw:
+                return f"waiting for {draw['title']}, which works with the library's styles"
+            if any(e["kind"] == "draw" for e in self.external):
+                return "waiting for an outside draw, which works with the library's styles"
         return None
 
     def _nobody_to_cast(self, job: dict) -> str | None:

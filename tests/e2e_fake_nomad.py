@@ -322,6 +322,32 @@ def inside(slug: str) -> int:
     check(job["status"] == "done" and job["nomad"]["stage"] == 1, f"two-stage job done at stage 2 ({job['status']})")
     check(f"cli chapters {slug}" in text and f"cli bible {slug}" in text, "both stages' commands are in the log")
 
+    # The library's image styles are no serial's file: a worker gets them with its bundle, and a style its step
+    # makes comes back into the library
+    from serial_audio import images
+    images.save_styles({"film": "A film still."})
+    job = submit("screenplay", {"slug": slug, "chapters": "1"}, args=["style", "anime", "--text=Cel shading."])
+    check(run_until(finished(job)), "the step that makes a style finished")
+    report = (job["nomad"].get("reports") or {}).get("0") or {}
+    check(job["status"] == "done" and report.get("applied") == ["../_styles.yaml"],
+          f"the worker's styles file was written back ({job['status']}, {report})")
+    check(images.load_styles() == {"film": "A film still.", "anime": "Cel shading."},
+          f"the library has the style the bundle carried and the one the worker made ({images.load_styles()})")
+    check("[web] wrote: ../_styles.yaml" in log(job), "the job's log names the file")
+    job = submit("screenplay", {"slug": slug, "chapters": "1"}, args=["images", slug])
+    check(run_until(finished(job)), "a step that only reads the styles finished")
+    check("style anime: Cel shading." in log(job) and not ((job["nomad"].get("reports") or {}).get("0") or {}).get("applied"),
+          "it read both styles and sent none back")
+
+    # A serial's own text of a style is a file of the serial: it comes back as one, and the library's list stays
+    job = submit("screenplay", {"slug": slug, "chapters": "1"}, args=["style", "anime", "--text=Flat cels.", "--serial", slug])
+    check(run_until(finished(job)), "the step that gives the serial its own text finished")
+    report = (job["nomad"].get("reports") or {}).get("0") or {}
+    check(job["status"] == "done" and report.get("applied") == ["images/_styles.yaml"],
+          f"the worker's file of the serial's own texts was written back ({job['status']}, {report})")
+    check(images.load_own_styles(slug) == {"anime": "Flat cels."} and images.load_styles()["anime"] == "Cel shading.",
+          f"the serial has its own text and the library keeps its ({images.load_own_styles(slug)}, {images.load_styles()})")
+
     # Backlog work queued ahead of another job runs after it, one job at a time
     trio = m.submit([{"kind": "render", "params": {"slug": slug, "chapter": 2, "backlog": True}},
                      {"kind": "render", "params": {"slug": slug, "chapter": 3, "backlog": True}},

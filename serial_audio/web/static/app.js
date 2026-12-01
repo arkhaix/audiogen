@@ -1630,11 +1630,17 @@ function openCast(slug, ids, v) {
 
 // Looks and images
 
-// The image style the Bible tab shows for a serial: the one last chosen there, else the serial's first.
+// The library's styles that a serial has an image in.
+function drawnStyles(b) {
+  return b.draw.styles.filter((s) => s.drawn);
+}
+
+// The image style the Bible tab shows for a serial: the one last chosen there when the serial has an image in it,
+// else the first one it has an image in, else the library's first.
 function shownStyle(b, slug) {
-  const names = b.draw.styles.map((s) => s.name);
+  const drawn = drawnStyles(b).map((s) => s.name);
   const chosen = store.get(`style:${slug}`, null);
-  return names.includes(chosen) ? chosen : names[0] || null;
+  return drawn.includes(chosen) ? chosen : drawn[0] || b.draw.styles[0]?.name || null;
 }
 
 // Whether a queued or running draw in the style takes the subject, named or as one of everyone.
@@ -1717,19 +1723,20 @@ function looksBar(b, slug) {
         { slug, chapters: rangeText(unread).replaceAll(" ", ""), ...storedLLM(), model: undefined }, { cls: "primary" })}`);
   const style = shownStyle(b, slug);
   const st = d.styles.find((s) => s.name === style);
+  const drawn = drawnStyles(b);
   const ready = st ? st.ready : d.ready;
-  const inStyle = d.styles.length > 1 ? ` in the ${titled(style).toLowerCase()} style` : "";
+  const inStyle = drawn.length > 1 ? ` in the ${titled(style).toLowerCase()} style` : "";
   const images = (ready ? `${plural(ready, "main character or common setting has", "main characters and common settings have")} no image${inStyle}.`
     : `Every main character and common setting has an image${inStyle}.`)
     + (d.undescribed ? ` ${plural(d.undescribed, "setting waits", "settings wait")} for a look detail from the text.` : "")
     + (!ready ? "" : activeJobs(slug, null, "draw").length ? " A draw is queued." : ` <button class="sm primary" data-act="draw-open" data-key="">Draw them…</button>`);
-  const pick = d.styles.length < 2 ? "" : `<div class="row tight"><b>Style.</b>
-      <div class="filters">${d.styles.map((s) => `<button class="${s.name === style ? "on" : ""}" data-act="bible-style" data-style="${esc(s.name)}">${esc(titled(s.name))}</button>`).join("")}</div></div>`;
+  const pick = drawn.length < 2 ? "" : `<div class="row tight"><b>Style.</b>
+      <div class="filters">${drawn.map((s) => `<button class="${s.name === style ? "on" : ""}" data-act="bible-style" data-style="${esc(s.name)}">${esc(titled(s.name))}</button>`).join("")}</div></div>`;
   return `<div class="panel pad stack" style="margin-bottom:12px">
       <div><b>Looks.</b> ${looks}</div>
       <div><b>Images.</b> ${images}</div>
       ${pick}
-      ${st?.text ? `<div class="small muted">${d.styles.length > 1 ? "" : "Style: "}${esc(st.text)}</div>` : ""}
+      ${st?.drawn && st.text ? `<div class="small muted">${drawn.length > 1 ? (st.own ? "This serial's own text: " : "") : `${esc(titled(style))} style${st.own ? ", this serial's own text" : ""}: `}${esc(st.text)}</div>` : ""}
     </div>`;
 }
 
@@ -1740,31 +1747,55 @@ function openDraw(slug, key, b) {
   const style = shownStyle(b, slug);
   const image = subject?.images?.[style];
   const d = b.draw;
-  const textOf = (name) => d.styles.find((s) => s.name === name)?.text || "";
+  const entry = (name) => d.styles.find((s) => s.name === name);
+  // The text the serial paints with in a style, the library's text of it, and whether the first is the serial's own.
+  const textOf = (name) => entry(name)?.text || "";
+  const sharedOf = (name) => (entry(name)?.own ? entry(name).shared : entry(name)?.text) || "";
+  const ownOf = (name) => !!entry(name)?.own;
   const common = `<div class="fields">
       <label class="field"><span>Candidates</span><input type="number" name="candidates" value="2" min="1" max="8"></label>
       <label class="field"><span>Image model</span><select name="image_model">${options(Object.entries(d.models), d.model)}</select></label>
     </div>
     <div class="fields">
       <label class="field"><span>Style</span><select name="style">${options([...d.styles.map((s) => [s.name, titled(s.name)]), ["", "A new style…"]], style || "")}</select></label>
-      <label class="field"><span>Name of the new style</span><input type="text" name="style_new" placeholder="film, anime, ink ..."${style ? " disabled" : ""}></label>
+      <label class="field"><span>Name of the new style</span><input type="text" name="style_new" placeholder="film, anime, ink wash ..."${style ? " disabled" : ""}></label>
     </div>
-    <label class="field"><span>Text of the style (a change applies from this draw on)</span><textarea name="style_text" rows="3" placeholder="The image pass chooses one">${esc(textOf(style))}</textarea></label>`;
+    <label class="field"><span>Text of the style (a change applies from this draw on)</span><textarea name="style_text" rows="3" placeholder="Leave it empty, and the style pass writes one from the style's name">${esc(textOf(style))}</textarea></label>
+    <label class="inline small"><input type="checkbox" name="style_own"${ownOf(style) ? " checked" : ""}> this text is for this serial alone, and the other serials keep the library's text</label>`;
   let last = style || "";
+  let lastOwn = ownOf(last);
   const styleInput = (form) => {
     const picked = field(form, "style").value;
+    const own = field(form, "style_own");
+    const text = field(form, "style_text");
     field(form, "style_new").disabled = !!picked;
-    if (picked !== last) field(form, "style_text").value = textOf(picked);
+    if (picked !== last) {
+      text.value = textOf(picked);
+      own.checked = ownOf(picked);
+    } else if (own.checked !== lastOwn && text.value.trim() === (lastOwn ? textOf(picked) : sharedOf(picked))) {
+      // The box changed over a text that was not edited, so the field shows the other of the two texts.
+      text.value = own.checked ? textOf(picked) : sharedOf(picked);
+    }
+    // A serial's own text stands in for a text the library has.
+    own.disabled = !sharedOf(picked) && !ownOf(picked);
+    if (own.disabled) own.checked = false;
     last = picked;
+    lastOwn = own.checked;
   };
   const styleOf = (form) => {
     const name = field(form, "style").value
       || field(form, "style_new").value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
     const text = field(form, "style_text").value.trim();
-    if (!name && d.styles.length) throw new Error("Name the new style, or pick one of the serial's styles.");
-    if (name && d.styles.length && !d.styles.some((s) => s.name === name) && !text) throw new Error("Give the new style its text.");
+    if (!name && d.styles.length) throw new Error("Name the new style, or pick one of the library's styles.");
+    const own = checked(form, "style_own");
+    if (own && !text) throw new Error("Write this serial's own text of the style, or clear the box under it.");
     if (name) store.set(`style:${slug}`, name);
-    return { style: name || undefined, style_text: text && text !== textOf(name) ? text : undefined };
+    if (own) {
+      const same = ownOf(name) && text === textOf(name);
+      return { style: name || undefined, style_text: same ? undefined : text, style_own: same ? undefined : true };
+    }
+    // Without the box the text is the library's, and a serial that had its own paints with the library's again.
+    return { style: name || undefined, style_text: text && text !== sharedOf(name) ? text : undefined, style_shared: ownOf(name) || undefined };
   };
   if (!subject) {
     openDialog({

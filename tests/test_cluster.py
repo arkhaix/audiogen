@@ -2790,6 +2790,12 @@ class EstimateTest(unittest.TestCase):
         p = self.m.progress(cast, T0 + 4000)
         self.assertAlmostEqual(p["eta"], nomad.OVERRUN_SHARE * briefs + voices)
 
+        # A stage that is estimated at no time at all has no share to show at the moment its step begins.
+        quick = {**cast, "nomad": {**cast["nomad"], "stages": cast["nomad"]["stages"][:1]}}
+        with mock.patch.object(self.m, "_stage_seconds", lambda job, st, node: nomad.PRE_STEP):
+            p = self.m.progress(quick, T0)
+        self.assertEqual((p["eta"], p["fraction"]), (0.0, None))
+
         # While the worker waits for the machine there is no time left to show.
         self.m.log_path(cast).write_text("[worker] waiting: ComfyUI is running a prompt\n", encoding="utf-8")
         p = self.m.progress(cast, T0 + 20)
@@ -3939,12 +3945,12 @@ class KindsTest(unittest.TestCase):
         self.assertEqual(jobs.RENDER_NEUTRAL, {"render", "say-options"})
         self.assertEqual(jobs.BACKLOG_BESIDE, frozenset({"render", "check-takes"}))
         self.assertEqual(nomad.LLM_KINDS, {"character-pass", "screenplay", "bios", "look-pass"})
-        self.assertEqual(nomad.LOOK_KINDS, {"look-pass", "draw", "pick-image"})
+        self.assertEqual(nomad.LOOK_KINDS, {"look-pass", "draw", "pick-image", "style"})
         self.assertEqual(nomad.SERIAL_WIDE, {"character-pass", "cast", "bios", "reset-bible", "pick-voice", "fetch",
                                              "say-as", "voice-effect", "say-options"})
         self.assertEqual(nomad.CONFIG_WRITERS, {"cast", "bios", "pick-voice", "say-as", "voice-effect", "say-options"})
         self.assertEqual(nomad.CHAPTER_KINDS, {"render", "screenplay", "check-takes"})
-        self.assertEqual(nomad.NO_CHAPTER_INPUT, {"say-options", "look-pass", "draw", "pick-image"})
+        self.assertEqual(nomad.NO_CHAPTER_INPUT, {"say-options", "look-pass", "draw", "pick-image", "style"})
         self.assertEqual(nomad.NO_SCRIPT_INPUT, {"cast", "bios", "pick-voice", "voice-effect"})
         self.assertEqual(nomad.VOICE_READERS, {"render", "check-takes"})
         self.assertEqual(nomad.SYNC_KIND, kinds.SYNC)
@@ -3965,8 +3971,8 @@ class KindsTest(unittest.TestCase):
 
         # A kind without stages runs on the app's machine, and a kind that no entry names has none either.
         on_the_app = {name for name, kind in kinds.KINDS.items() if kind.stages is None}
-        self.assertEqual(on_the_app, {"pick-image", "pick-voice", "say-as", "voice-effect", "fetch", "add-royalroad",
-                                      "add-epub", "reset-bible", "prune-media"})
+        self.assertEqual(on_the_app, {"pick-image", "style", "pick-voice", "say-as", "voice-effect", "fetch",
+                                      "add-royalroad", "add-epub", "reset-bible", "prune-media"})
         for name in sorted(on_the_app) + ["no-such-kind"]:
             self.assertIsNone(nomad.job_stages({"kind": name, "args": [name]}), name)
         with self.assertRaises(KeyError):

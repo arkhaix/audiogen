@@ -312,7 +312,8 @@ def cmd_draw(args) -> int:
     try:
         draw(args.slug, characters=_ids(args.characters), settings=_ids(args.settings), candidates=args.candidates,
              seed0=args.seed, redraw=args.redraw, prompt=args.prompt, redo_brief=args.redo_brief, note=args.note,
-             image_model=args.image_model, style=args.style, style_text=args.style_text, limit=args.limit,
+             image_model=args.image_model, style=args.style, style_text=args.style_text,
+             style_own=args.style_own, style_shared=args.style_shared, limit=args.limit,
              briefed=args.briefed, dry_run=args.dry_run,
              comfy_url=args.comfy_url, backend=args.backend, model=args.model, effort=args.effort,
              on_limit=args.on_limit)
@@ -333,15 +334,42 @@ def cmd_pick_image(args) -> int:
     return 0
 
 
+def cmd_style(args) -> int:
+    from .images import load_styles, rename_style, set_own_style, set_style
+    if sum(map(bool, (args.text, args.rename, args.shared))) != 1 or (args.shared and not args.serial):
+        print("style: give --text or --rename, each with or without --serial, or --shared with --serial",
+              file=sys.stderr)
+        return 2
+    try:
+        if args.rename:
+            moved = rename_style(args.name, args.rename, slug=args.serial)
+            where = f"in {args.serial}" if args.serial else "in the library's list"
+            print(f"style {args.name}: now {args.rename} {where}, with the images of {len(moved)} serial(s)")
+        elif args.shared:
+            set_own_style(args.serial, args.name, None)
+            print(f"style {args.name}: {args.serial} paints with the library's text, "
+                  f"{load_styles().get(args.name) or 'which the style pass has still to write'}")
+        elif args.serial:
+            print(f"style {args.name}, for {args.serial} alone: {set_own_style(args.serial, args.name, args.text)[args.name]}")
+        else:
+            print(f"style {args.name}: {set_style(args.name, args.text)[args.name]}")
+    except ValueError as e:
+        print(f"style: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_images(args) -> int:
-    from .images import load_briefs, records
+    from .images import drawn_styles, load_own_styles, load_styles, records
     from .looks import load_looks, load_settings, unread
     looks, places = load_looks(args.slug), load_settings(args.slug)
     waiting = unread(args.slug)
     print(f"looks: {len(looks)} characters and {len(places)} settings have details"
           + (f"; {len(waiting)} chapters are not read yet" if waiting else ""))
-    for name, text in load_briefs(args.slug)["styles"].items():
-        print(f"style {name}: {text}")
+    styles, own = load_styles(), load_own_styles(args.slug)
+    for name in [*styles, *(n for n in drawn_styles(args.slug, styles) if n not in styles)]:
+        whose = ", the serial's own text" if name in own else ""
+        print(f"style {name}{whose}: {own.get(name) or styles.get(name) or '(the library has no text for it)'}")
         for key, r in records(args.slug, name).items():
             print(f"  {key}: {r.get('status')} seed {r.get('seed')}, {len(r.get('candidates') or [])} candidates, "
                   f"{r.get('model')}")
@@ -745,10 +773,18 @@ def main(argv=None) -> int:
     p.add_argument("--prompt", help="use this description instead of the image pass's (one subject only)")
     p.add_argument("--redo-brief", action="store_true", help="ask the image pass for a fresh description first")
     p.add_argument("--note", help="why the image is being replaced, recorded with the old one")
-    p.add_argument("--style", help="the name of the style to paint in, such as film (default: the serial's first "
-                                   "style). A name the serial doesn't have makes a new style")
-    p.add_argument("--style-text", help="the style's text from this draw on: the medium, the rendering, the palette "
-                                        "and the light, in a sentence or two. Kept for later draws")
+    p.add_argument("--style", help="the name of the style to paint in, such as film (default: the first of the "
+                                   "library's styles the serial has an image in, else the library's first). A "
+                                   "name the library doesn't have makes a new style, and the style pass writes "
+                                   "its text from the name")
+    p.add_argument("--style-text", help="the style's text from this draw on, for every serial: the medium, the "
+                                        "rendering, the palette and the light, in a sentence or two. The serial "
+                                        "paints with it too, so its own text of the style goes")
+    p.add_argument("--style-own", action="store_true",
+                   help="with --style-text: the text is this serial's own, which it paints with in place of the "
+                        "library's, and the library's text stays")
+    p.add_argument("--style-shared", action="store_true",
+                   help="the serial's own text of the style goes, and it paints with the library's again")
     p.add_argument("--image-model", choices=["qwen21", "krea2"],
                    help="qwen21: Qwen Image 2.1. krea2: Krea 2 turbo. Default: serial.yaml image_model, else qwen21")
     p.add_argument("--briefed", action="store_true", help="ask no LLM, and leave a subject without a cached "
@@ -767,8 +803,24 @@ def main(argv=None) -> int:
     p.add_argument("subject", help="characters/<id> or settings/<id>")
     p.add_argument("--seed", type=int, help="candidate seed to use (default: keep the current choice)")
     p.add_argument("--no-approve", action="store_true", help="leave the status as it is instead of marking approved")
-    p.add_argument("--style", help="the name of the style whose image this is (default: the serial's first style)")
+    p.add_argument("--style", help="the name of the style whose image this is (default: as for draw)")
     p.set_defaults(fn=cmd_pick_image)
+
+    p = sub.add_parser("style", help="give one of the library's image styles its text, give a serial its own "
+                                     "text of one, or rename one")
+    p.add_argument("name", help="the style's name, such as film")
+    p.add_argument("--text", help="the style's text, for every serial. A name the library doesn't have makes a "
+                                  "new style. With --serial: that serial's own text, which it paints with in "
+                                  "place of the library's")
+    p.add_argument("--rename", metavar="NEW", help="rename the style in the library's list and move every "
+                                                   "serial's images in it")
+    p.add_argument("--shared", action="store_true", help="with --serial: the serial's own text of the style goes, "
+                                                         "and it paints with the library's again")
+    p.add_argument("--serial", metavar="SLUG", help="with --text or --shared: the serial whose own text it is. "
+                                                    "With --rename: move only this serial's images to the style "
+                                                    "NEW, with its own text when the library has that style, and "
+                                                    "leave the library's list as it is")
+    p.set_defaults(fn=cmd_style)
 
     p = sub.add_parser("images", help="list the bible's images and how far the look pass has read")
     p.add_argument("slug")

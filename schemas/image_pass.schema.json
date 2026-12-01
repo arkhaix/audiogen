@@ -1,10 +1,6 @@
 {
   "type": "object",
   "properties": {
-    "style": {
-      "type": "string",
-      "description": "One or two sentences that set the look of every picture in this serial's bible: medium, rendering, palette and light. The style in use, word for word, when the input names one."
-    },
     "images": {
       "type": "array",
       "items": {
@@ -21,6 +17,6 @@
       }
     }
   },
-  "required": ["style", "images"],
+  "required": ["images"],
   "additionalProperties": false
 }

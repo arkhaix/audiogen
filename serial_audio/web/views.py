@@ -762,10 +762,12 @@ def bible(slug: str) -> dict:
     the styles it has none in left out. Its "appearances" are its second appearances, each {"id", "appearance",
     "name", "look", "images"}. A setting is its record with "id" and "images", the settings with the most
     chapters first. looks is {"read", "unread"}: the chapters a look pass has read, and those with a character
-    pass that wait for one. draw is {"styles", "ready", "undescribed", "model", "models"}: the serial's styles in
-    their order, each {"name", "text", "ready"} with how many subjects a draw for everyone would take in it, how
-    many it would take in a style that has no image yet, how many settings wait for a look detail, and the image
-    models by key with the one a draw uses.
+    pass that wait for one. draw is {"styles", "ready", "undescribed", "model", "models"}: the library's styles in
+    their order, and after them a style the serial has images in that the library's list lacks, each {"name",
+    "text", "drawn", "ready"} with the text the serial paints with, whether it has an image in the style and how
+    many subjects a draw for everyone would take in it, and for a style the serial has its own text of also "own",
+    True, and "shared", the library's text. Then how many a draw would take in a style that has no image yet, how
+    many settings wait for a look detail, and the image models by key with the one a draw uses.
     """
     b = _bible(slug)
     serial = _yaml(lib.serial_dir(slug) / "serial.yaml", {}) or {}
@@ -776,8 +778,9 @@ def bible(slug: str) -> dict:
     looks = {k: v for k, v in looks.items() if isinstance(v, list)} if isinstance(looks, dict) else {}
     places = {k: v for k, v in places.items() if isinstance(v, dict)} if isinstance(places, dict) else {}
     pictures = _image_records(slug)
-    briefs = images.read_briefs(_yaml(lib.serial_dir(slug) / "images" / "_briefs.yaml", {}))
-    names = list(briefs["styles"]) + [name for name in pictures if name not in briefs["styles"]]
+    texts = images.read_styles(_yaml(images.styles_path(), {}))
+    own = images.read_styles(_yaml(images.own_styles_path(slug), {}))
+    names = list(texts) + [name for name in pictures if name not in texts]
     found = images.subjects(b, looks, places)
 
     def shown(key: str, look: list) -> dict:
@@ -808,8 +811,9 @@ def bible(slug: str) -> dict:
         elif "characters_present" in _chapter_meta(slug, n):
             unread.append(n)
     todo = images.plan(serial, found, set(), limit=10 ** 6)
-    styles = [{"name": name, "text": briefs["styles"].get(name),
-               "ready": len(images.plan(serial, found, set(pictures.get(name, {})), limit=10 ** 6)["keys"])}
+    styles = [{"name": name, "text": own.get(name) or texts.get(name), "drawn": name in pictures,
+               "ready": len(images.plan(serial, found, set(pictures.get(name, {})), limit=10 ** 6)["keys"]),
+               **({"own": True, "shared": texts.get(name)} if name in own else {})}
               for name in names]
     return {"characters": chars, "pronunciations": pron, "settings": settings,
             "looks": {"read": read, "unread": unread},

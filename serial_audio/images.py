@@ -4,14 +4,17 @@ For every subject that qualifies and has no image yet:
   1. An image pass (LLM) turns the bible's record into a description. A character's record is its bible entry
      with its facts, and the look details when a look pass (looks.py) has read its chapters. A setting's record
      is what the look pass kept of it.
-  2. ComfyUI paints N candidates of it in one of the serial's styles, with the seeds seed0, seed0 + 1, ... When no
+  2. ComfyUI paints N candidates of it in one of the library's styles, with the seeds seed0, seed0 + 1, ... When no
      ComfyUI answers, the job starts one and stops it at the end.
   3. The first candidate is filed with status "auto", to pick another or approve after looking.
 
-A serial has one style or more, each with a name and a text that goes in front of every description. A subject has
-one description, and an image of its own in each style.
+The library has one list of styles, each with a name and a text that goes in front of every description. Every
+serial paints in them, and a serial can have a text of its own for a style, which it paints with in place of the
+library's. A subject has one description, and an image of its own in each style it was drawn in.
 
-library/<slug>/images/_briefs.yaml                      the serial's styles and each subject's description
+library/_styles.yaml                                    the library's styles
+library/<slug>/images/_styles.yaml                      the serial's own texts of the library's styles
+library/<slug>/images/_briefs.yaml                      each subject's description
 library/<slug>/images/<style>/<kind>/<id>.yaml          a subject's record in a style: prompt, candidates, the chosen
                                                         one, earlier rounds
 library/<slug>/images/<style>/<kind>/<id>/<seed>.webp   a candidate, with <seed>.thumb.webp beside it
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -37,6 +41,9 @@ from .llm import LLMError, run_pass
 
 IMAGE_PROMPT = lib.PROMPTS / "image_pass.system.md"
 IMAGE_SCHEMA = lib.SCHEMAS / "image_pass.schema.json"
+STYLE_PROMPT = lib.PROMPTS / "style_pass.system.md"
+STYLE_SCHEMA = lib.SCHEMAS / "style_pass.schema.json"
+STYLES_FILE = "_styles.yaml"
 KINDS = ("characters", "settings")
 DEFAULT_MODEL = "qwen21"
 # width and height, multiples of 16
@@ -47,9 +54,8 @@ FRAMING = {
                   "background. No text or lettering.",
     "settings": "A wide view of one place, seen from a little distance. No text or lettering.",
 }
-DEFAULT_STYLE = "Painterly book illustration with visible brushwork, muted natural colours and soft directional light."
-# the name of the style a serial's first draw makes when it names none
-DEFAULT_STYLE_NAME = "main"
+# the style a draw makes when it names none and the library has none
+DEFAULT_STYLE_NAME = "painterly"
 IMAGE_FOR = ("major", "recurring")
 SETTING_CHAPTERS = 2
 APPEARANCE_CHAPTERS = 2
@@ -223,20 +229,246 @@ def plan(serial: dict, found: dict[str, dict], have, *, named: list[str] | None 
             "left": max(0, len(ready) - limit), "kept": []}
 
 
+# Styles
+
+def styles_path() -> Path:
+    return lib.LIBRARY / STYLES_FILE
+
+
+def read_styles(data) -> dict[str, str]:
+    """The styles of a parsed _styles.yaml, the library's or a serial's own, as {name: text} in the order they
+    were made. An entry whose name names no folder, or whose text is empty, is left out, and a file that is not
+    a list of styles reads as empty."""
+    styles = data.get("styles") if isinstance(data, dict) else None
+    return {str(k): v for k, v in (styles if isinstance(styles, dict) else {}).items()
+            if look_record.ID_RE.match(str(k)) and str(k) not in KINDS and isinstance(v, str) and v.strip()}
+
+
+def load_styles() -> dict[str, str]:
+    """read_styles() of the library's _styles.yaml, or of nothing before the library's first style."""
+    return read_styles(lib.load_yaml(styles_path(), {}))
+
+
+def save_styles(styles: dict[str, str]) -> None:
+    lib.replace_yaml(styles_path(), {"styles": dict(styles)})
+
+
+def drawn_in(slug: str, style: str) -> bool:
+    """Whether a serial has a subject's record in a style."""
+    return any(next((images_dir(slug) / style / kind).glob("*.yaml"), None) is not None for kind in KINDS)
+
+
+def drawn_styles(slug: str, styles: dict[str, str] | None = None) -> list[str]:
+    """The styles a serial has an image in: the library's in their order, then the ones the library's list
+    lacks, by name.
+
+    slug: the serial.
+    styles: the library's styles, for a caller that has loaded them.
+    """
+    styles = load_styles() if styles is None else styles
+    base = images_dir(slug)
+    other = sorted(p.name for p in base.iterdir() if p.is_dir() and p.name not in styles
+                   and look_record.ID_RE.match(p.name) and p.name not in KINDS) if base.is_dir() else []
+    return [name for name in [*styles, *other] if drawn_in(slug, name)]
+
+
+def first_style(slug: str, styles: dict[str, str] | None = None) -> str:
+    """The style a serial's job works in when it names none.
+
+    slug: the serial.
+    styles: the library's styles, for a caller that has loaded them.
+    Returns the first of drawn_styles(), else the library's first style, else DEFAULT_STYLE_NAME.
+    """
+    styles = load_styles() if styles is None else styles
+    return next(iter(drawn_styles(slug, styles)), next(iter(styles), DEFAULT_STYLE_NAME))
+
+
+def painted_with(have: dict[str, dict]) -> str | None:
+    """The style text a serial's images in one style were painted with.
+
+    have: the serial's records in the style, from records().
+    Returns the text of the record that was made last, or None when no record has one.
+    """
+    dated = [r for r in have.values() if isinstance(r.get("style"), str) and r["style"].strip()]
+    return max(dated, key=lambda r: str(r.get("created_at") or ""))["style"] if dated else None
+
+
+def style_input(name: str, styles: dict[str, str]) -> str:
+    """The style pass's input: the name of the style to write, and the library's other styles with their texts."""
+    lines = [f"# New style: {name.replace('-', ' ')}", "", "## Styles the library has"]
+    lines += [f"- {other.replace('-', ' ')}: {text}" for other, text in styles.items() if other != name] or ["- (none yet)"]
+    return "\n".join(lines) + "\n"
+
+
+def style_pass(name: str, styles: dict[str, str], *, backend="auto", model="opus", effort=None, on_limit="api",
+               log=print) -> str:
+    """Asks the LLM for the text of a style, from the style's name.
+
+    name: the style's name, such as film.
+    styles: the library's styles, which the pass sees beside the name.
+    backend, model, effort, on_limit: passed to run_pass.
+    log: receives the progress line.
+    Returns the text on one line. Raises LLMError when the pass fails or returns no text.
+    """
+    result = run_pass(STYLE_PROMPT.read_text(encoding="utf-8"), style_input(name, styles), lib.load_json(STYLE_SCHEMA),
+                      model=model, effort=effort, backend=backend, on_limit=on_limit, log=log,
+                      instruction="Write the text of the new style and answer with the JSON object only.")
+    text = " ".join(str(result.data.get("text") or "").split())
+    if not text:
+        raise LLMError(f"the style pass didn't return a text for the style {name}")
+    log(f"style pass: the text of {name} via {result.backend}/{result.model}, est ${result.cost_estimate_usd or 0:.4f}")
+    return text
+
+
+def set_style(name: str, text: str) -> dict[str, str]:
+    """Gives a style of the library its text, and makes the style when the library doesn't have it.
+
+    name: the style's name.
+    text: its text.
+    Returns the library's styles. Raises ValueError on a name that names no folder and on an empty text.
+    """
+    name, text = style_name(name), " ".join(str(text or "").split())
+    if not text:
+        raise ValueError(f"the style {name} needs a text")
+    styles = load_styles()
+    if styles.get(name) != text:
+        styles[name] = text
+        save_styles(styles)
+    return styles
+
+
+def has_serial(slug: str) -> bool:
+    """Whether the library has a serial of this name. False for a name that is no folder's name by itself."""
+    return bool(look_record.ID_RE.match(str(slug))) and (lib.serial_dir(slug) / "serial.yaml").is_file()
+
+
+def own_styles_path(slug: str) -> Path:
+    return images_dir(slug) / STYLES_FILE
+
+
+def load_own_styles(slug: str) -> dict[str, str]:
+    """A serial's own texts of the library's styles, as {name: text}. The serial paints with each in place of
+    the library's text of that style."""
+    return read_styles(lib.load_yaml(own_styles_path(slug), {}))
+
+
+def set_own_style(slug: str, name: str, text: str | None) -> dict[str, str]:
+    """Gives a serial its own text of one of the library's styles, or takes it away.
+
+    slug: the serial.
+    name: the style's name.
+    text: the text the serial paints with in place of the library's. None takes the serial's own text away, so
+        it paints with the library's again.
+    Returns the serial's own texts. Raises ValueError, before it writes anything, on a serial the library
+    doesn't have, on a name that names no folder, on an empty text, and on a text for a style the library
+    doesn't have.
+    """
+    name = style_name(name)
+    if not has_serial(slug):
+        raise ValueError(f"no serial {slug} in the library")
+    own = load_own_styles(slug)
+    if text is None:
+        if name in own:
+            del own[name]
+            lib.replace_yaml(own_styles_path(slug), {"styles": own})
+        return own
+    text = " ".join(str(text).split())
+    if not text:
+        raise ValueError(f"the style {name} needs a text")
+    if name not in load_styles():
+        raise ValueError(f"the library has no style {name}, so {slug} can't have its own text of it: give the "
+                         f"style its text for every serial first")
+    if own.get(name) != text:
+        own[name] = text
+        lib.replace_yaml(own_styles_path(slug), {"styles": own})
+    return own
+
+
+def _restyled(record, name: str, new: str) -> bool:
+    """Points the candidates of a record, and of its earlier rounds, at the folder of the style's new name.
+    Returns whether any changed."""
+    old, changed = f"images/{name}/", False
+    rounds = [record] + list(record.get("history") or []) if isinstance(record, dict) else []
+    for batch in rounds:
+        for cand in (batch.get("candidates") or []) if isinstance(batch, dict) else []:
+            for field in ("image", "thumb"):
+                if isinstance(cand, dict) and isinstance(cand.get(field), str) and cand[field].startswith(old):
+                    cand[field] = f"images/{new}/" + cand[field][len(old):]
+                    changed = True
+    return changed
+
+
+def rename_style(name: str, new: str, *, slug: str | None = None, log=print) -> list[str]:
+    """Renames a style: its entry in the library's list, and every serial's images in it and own text of it.
+
+    name, new: the style's name and the name it gets.
+    slug: move only this serial's images under the new name, and leave the library's list as it is. Its own text
+        goes along when the library has a style of the new name.
+    log: receives one line per serial whose images move.
+    Returns the serials whose images moved. The style keeps its place in the list, and a description stays, because
+    the styles share it. A serial's own text under the new name stays, and its own text under the old name then
+    stays too. A run after one that was cut short finishes it. Raises ValueError, before it changes
+    anything, on a name that names no folder, when nothing has the old name, when the library has both names, and
+    when a serial that would move has images under the new name.
+    """
+    # Check
+    name, new = style_name(name), style_name(new)
+    if name == new:
+        raise ValueError(f"the style is {name} already")
+    styles = load_styles()
+    if slug and not has_serial(slug):
+        raise ValueError(f"no serial {slug} in the library")
+    folders = sorted(lib.LIBRARY.iterdir()) if lib.LIBRARY.is_dir() else []
+    serials = [slug] if slug else [p.name for p in folders if (p / "serial.yaml").is_file()]
+    movers = [s for s in serials if (images_dir(s) / name).is_dir()]
+    owners = [s for s in serials if name in load_own_styles(s)]
+    if slug and not movers:
+        raise ValueError(f"{slug} has no images in the style {name}")
+    if not slug and name in styles and new in styles:
+        raise ValueError(f"the library has a style {new} already")
+    if not slug and name not in styles and not movers and not owners:
+        raise ValueError(f"the library has no style {name}")
+    taken = [s for s in movers if (images_dir(s) / new).is_dir() and any((images_dir(s) / new).iterdir())]
+    if taken:
+        raise ValueError(f"{', '.join(taken)} has images in the style {new} already")
+
+    # The list
+    if not slug and name in styles:
+        save_styles({(new if k == name else k): v for k, v in styles.items()})
+
+    # Own texts
+    # a serial's own text stands in for a text the library has, so it goes only to a name the list has
+    for s in owners if new in load_styles() else []:
+        own = load_own_styles(s)
+        if new not in own:
+            lib.replace_yaml(own_styles_path(s), {"styles": {(new if k == name else k): v for k, v in own.items()}})
+
+    # Images
+    for s in movers:
+        src, dst = images_dir(s) / name, images_dir(s) / new
+        count = 0
+        for kind in KINDS:
+            for path in sorted((src / kind).glob("*.yaml")):
+                record = lib.load_yaml(path)
+                count += 1
+                if _restyled(record, name, new):
+                    lib.replace_yaml(path, record)
+        if dst.is_dir():
+            dst.rmdir()
+        os.replace(src, dst)
+        log(f"{s}: {count} image record(s) moved from the style {name} to {new}")
+    return movers
+
+
 # Briefs
 
 def read_briefs(data) -> dict:
-    """The serial's styles and its cache of descriptions, from the parsed _briefs.yaml: {"styles": {name: text},
-    "briefs": {key: {"prompt", "facts", "look", "details"}}}. The styles are in the order they were made, and the
-    first is the one a draw paints in when it names none. facts counts the look details a description saw, look
-    is their look_digest and details is their passages(). A description written by hand has "by": "hand". A part
-    of the file that is not what it should be reads as empty."""
-    data = data if isinstance(data, dict) else {}
-    styles = data.get("styles") if isinstance(data.get("styles"), dict) else {}
-    briefs = data.get("briefs") if isinstance(data.get("briefs"), dict) else {}
-    return {"styles": {str(k): v for k, v in styles.items()
-                       if look_record.ID_RE.match(str(k)) and str(k) not in KINDS and isinstance(v, str) and v.strip()},
-            "briefs": dict(briefs)}
+    """A serial's cache of descriptions, from the parsed _briefs.yaml: {"briefs": {key: {"prompt", "facts",
+    "look", "details"}}}. facts counts the look details a description saw, look is their look_digest and details
+    is their passages(). A description written by hand has "by": "hand". A file that is not what it should be
+    reads as empty."""
+    briefs = data.get("briefs") if isinstance(data, dict) else None
+    return {"briefs": dict(briefs) if isinstance(briefs, dict) else {}}
 
 
 def load_briefs(slug: str) -> dict:
@@ -248,12 +480,11 @@ def save_briefs(slug: str, cache: dict) -> None:
     lib.replace_yaml(images_dir(slug) / "_briefs.yaml", cache)
 
 
-def brief_input(serial: dict, batch: dict[str, dict], style: str | None) -> str:
+def brief_input(serial: dict, batch: dict[str, dict]) -> str:
     """The image pass's input for a batch of subjects.
 
     serial: the serial.yaml record.
     batch: {key: subject}, from subjects().
-    style: the style of the serial's pictures, or None when the pass is to choose one.
     Returns the text, with one section per subject under its key.
     """
     tags = ", ".join((serial.get("source") or {}).get("tags") or [])
@@ -262,7 +493,6 @@ def brief_input(serial: dict, batch: dict[str, dict], style: str | None) -> str:
         lines.append(f"tags: {tags}")
     if serial.get("description"):
         lines.append("blurb: " + " ".join(str(serial["description"]).split()))
-    lines.append(f"style in use: {style}" if style else "style in use: none yet, so choose one")
     for key, s in batch.items():
         lines += ["", f"## {key}", f"kind: {'character' if s['kind'] == 'characters' else 'setting'}",
                   f"name: {s['name']}"]
@@ -290,22 +520,21 @@ def brief_input(serial: dict, batch: dict[str, dict], style: str | None) -> str:
     return "\n".join(lines) + "\n"
 
 
-def brief_pass(serial: dict, batch: dict[str, dict], style: str | None, *, backend="auto", model="opus",
-               effort=None, on_limit="api", log=print) -> tuple[str, dict[str, str]]:
+def brief_pass(serial: dict, batch: dict[str, dict], *, backend="auto", model="opus", effort=None, on_limit="api",
+               log=print) -> dict[str, str]:
     """Asks the LLM for the description an image model paints each subject from.
 
     serial: the serial.yaml record.
     batch: {key: subject}.
-    style: the style of the serial's pictures, or None to have the pass choose one.
     backend, model, effort, on_limit: passed to run_pass.
     log: receives the progress lines.
-    Returns (style, {key: description}) with every key of batch. The style is the one given, when one was.
-    Raises LLMError when the pass fails or leaves a subject out.
+    Returns {key: description} with every key of batch. Raises LLMError when the pass fails or leaves a subject
+    out.
     """
     keys, out = list(batch), {}
     for start in range(0, len(keys), BRIEF_BATCH):
         part = {k: batch[k] for k in keys[start:start + BRIEF_BATCH]}
-        result = run_pass(IMAGE_PROMPT.read_text(encoding="utf-8"), brief_input(serial, part, style),
+        result = run_pass(IMAGE_PROMPT.read_text(encoding="utf-8"), brief_input(serial, part),
                           lib.load_json(IMAGE_SCHEMA), model=model, effort=effort, backend=backend,
                           on_limit=on_limit, log=log,
                           instruction="Write the description for every record above and answer with the JSON "
@@ -314,15 +543,14 @@ def brief_pass(serial: dict, batch: dict[str, dict], style: str | None, *, backe
         absent = [k for k in part if not got.get(k)]
         if absent:
             raise LLMError(f"the image pass didn't return a description for {', '.join(absent)}")
-        style = style or " ".join(str(result.data.get("style") or "").split()) or DEFAULT_STYLE
         out.update({k: got[k] for k in part})
         log(f"image pass: {len(part)} descriptions via {result.backend}/{result.model}, "
             f"est ${result.cost_estimate_usd or 0:.4f}")
-    return style or DEFAULT_STYLE, out
+    return out
 
 
 def compose(style: str, kind: str, brief: str) -> str:
-    """The whole prompt of a subject: the serial's style, the framing of its kind and its description."""
+    """The whole prompt of a subject: the style's text, the framing of its kind and its description."""
     return " ".join(part.strip() for part in (style, FRAMING[kind], brief) if part and part.strip())
 
 
@@ -525,14 +753,14 @@ def pick_image(slug: str, key: str, *, style: str | None = None, seed: int | Non
     """Files another candidate of a subject as its image in a style, by seed, and marks the image approved.
 
     slug, key: the serial and the subject.
-    style: the name of the style. None means the serial's first.
+    style: the name of the style. None means first_style().
     seed: the candidate, from the current round or an earlier one. None keeps the choice.
     approve: False leaves the status as it is.
     Returns the saved record. A candidate of an earlier round brings its round back, and the current round goes
     under history. Raises FileNotFoundError for a subject without an image in the style and ValueError for an
     unknown seed or a style name that names no folder.
     """
-    style = style_name(style or next(iter(load_briefs(slug)["styles"]), DEFAULT_STYLE_NAME))
+    style = style_name(style or first_style(slug))
     record = load_record(slug, key, style)
     if not record:
         raise FileNotFoundError(f"no image for {key} in the style {style}")
@@ -562,7 +790,8 @@ def pick_image(slug: str, key: str, *, style: str | None = None, seed: int | Non
 def draw(slug: str, *, characters: list[str] | None = None, settings: list[str] | None = None, candidates: int = 2,
          seed0: int | None = None, redraw: bool = False, prompt: str | None = None, redo_brief: bool = False,
          note: str | None = None, image_model: str | None = None, style: str | None = None,
-         style_text: str | None = None, limit: int = DRAW_LIMIT, briefed: bool = False,
+         style_text: str | None = None, style_own: bool = False, style_shared: bool = False,
+         limit: int = DRAW_LIMIT, briefed: bool = False,
          dry_run: bool = False, comfy_url: str = "http://127.0.0.1:8188", backend="auto", model="opus", effort=None,
          on_limit="api", log=print) -> list[dict]:
     """Describes and paints the subjects that need an image in one style, and files each one's first candidate.
@@ -578,9 +807,12 @@ def draw(slug: str, *, characters: list[str] | None = None, settings: list[str] 
     redo_brief: ask the image pass again for the subjects to draw.
     note: why an image is replaced, kept with the old one.
     image_model: a key of comfy.IMAGE_MODELS. None means serial.yaml image_model, else DEFAULT_MODEL.
-    style: the name of the style to paint in. None means the serial's first style, and DEFAULT_STYLE_NAME for a
-        serial without one. A name the serial doesn't have makes a new style.
-    style_text: the style's text from this draw on, kept for later draws. None means the text the style has.
+    style: the name of the style to paint in. None means first_style(). A name the library doesn't have makes a
+        new style.
+    style_text: the style's text from this draw on, for every serial. The serial paints with it too, so its own
+        text of the style goes. None means the text the style has.
+    style_own: style_text is this serial's own text of the style, and the library's text stays.
+    style_shared: the serial's own text of the style goes, and it paints with the library's again.
     limit: the most subjects an unnamed draw takes.
     briefed: ask no LLM. A subject without a cached description is left for a later draw.
     dry_run: describe and paint nothing.
@@ -588,28 +820,36 @@ def draw(slug: str, *, characters: list[str] | None = None, settings: list[str] 
     backend, model, effort, on_limit: passed to run_pass.
     log: receives the progress lines.
     Returns the records filed, or with dry_run the descriptions. A subject's description is asked for again when
-    its look details are not the ones its cached description saw, and one description serves every style. For a
-    style without a text, the image pass chooses one with the descriptions it writes and the draw keeps it. A
-    draw that asks for no description gives a serial's first style DEFAULT_STYLE and raises ComfyError for a
-    later style without a text. style_text is kept also when the draw finds nothing to draw. The prompts go to the ComfyUI that is
-    up on this machine, and one is started only when none is. When ComfyUI fails, the subjects painted before it
-    stay filed and the error is raised. Raises ComfyError, also for a style name that names no folder, and
-    LLMError when the image pass fails.
+    its look details are not the ones its cached description saw, and one description serves every style. The
+    serial paints with its own text of the style when it has one, else with the library's. A style that neither
+    has a text for takes the text the serial's images in it were painted with. Without such an image it gets its
+    text from the style pass, which writes it from the style's name, and a briefed draw raises ComfyError. Either
+    way the library keeps the text. What the draw is told about the style's text is kept also when it finds
+    nothing to draw. The prompts go to the ComfyUI that is up on this machine, and one is started only when none
+    is. When ComfyUI fails, the subjects painted before it stay filed and the error is raised. Raises ComfyError,
+    also for a style name that names no folder, for style_own without a text or with style_shared, and for a
+    text of the serial's own in a style the library doesn't have, and LLMError when a pass fails.
     """
     if candidates < 1:
         raise ComfyError("a draw needs one candidate or more for each subject")
+    given = " ".join((style_text or "").split())
+    if style_own and (style_shared or not given):
+        raise ComfyError("--style-own goes with --style-text, the serial's own text, and not with --style-shared")
 
     # Plan
     serial = lib.load_serial(slug)
-    cache = load_briefs(slug)
+    styles = load_styles()
     try:
-        name = style_name(style or next(iter(cache["styles"]), DEFAULT_STYLE_NAME))
+        name = style_name(style or first_style(slug, styles))
+        if style_own:
+            set_own_style(slug, name, given)
+        elif given or style_shared:
+            set_own_style(slug, name, None)
+            if given and given != styles.get(name):
+                set_style(name, given)
     except ValueError as e:
         raise ComfyError(str(e)) from None
-    given = " ".join((style_text or "").split())
-    if given and given != cache["styles"].get(name):
-        cache["styles"][name] = given
-        save_briefs(slug, cache)
+    cache = load_briefs(slug)
     found = subjects(lib.load_bible(slug), look_record.load_looks(slug), look_record.load_settings(slug))
     have = records(slug, name)
     named = [f"characters/{c}" for c in characters or []] + [f"settings/{s}" for s in settings or []]
@@ -632,7 +872,6 @@ def draw(slug: str, *, characters: list[str] | None = None, settings: list[str] 
     log(f"drawing {len(keys)}: {', '.join(keys)}" + (f" ({todo['left']} more wait for the next draw)" if todo["left"] else ""))
 
     # Briefs
-    kept = text = cache["styles"].get(name)
     briefs = cache["briefs"]
     seen = {k: {"facts": len(found[k]["look"]), "look": look_digest(found[k]["look"]),
                 "details": passages(found[k]["look"])} for k in keys}
@@ -644,18 +883,24 @@ def draw(slug: str, *, characters: list[str] | None = None, settings: list[str] 
     if briefed:
         stale = []
     if stale:
-        text, got = brief_pass(serial, {k: found[k] for k in stale}, text, backend=backend, model=model,
-                               effort=effort, on_limit=on_limit, log=log)
+        got = brief_pass(serial, {k: found[k] for k in stale}, backend=backend, model=model, effort=effort,
+                         on_limit=on_limit, log=log)
         briefs.update({k: {"prompt": words, **seen[k]} for k, words in got.items()})
-    if not text and any(k in briefs for k in keys):
-        if cache["styles"]:
-            raise ComfyError(f"the style {name} has no text yet, and this draw asks the image pass for no "
-                             f"description, so the pass can't choose one: give the style its text")
-        text = DEFAULT_STYLE
-    if stale or prompt or (text and text != kept):
-        if text:
-            cache["styles"][name] = text
+    if stale or prompt:
         save_briefs(slug, cache)
+
+    # Style
+    # read again, because a job on this machine may have changed the list while the image pass ran
+    styles = load_styles()
+    text = load_own_styles(slug).get(name) or styles.get(name)
+    if not text and any(k in briefs for k in keys):
+        text = painted_with(have)
+        if not text and briefed:
+            raise ComfyError(f"the style {name} has no text yet, and this draw asks no LLM that could write one: "
+                             f"give the style its text")
+        text = text or style_pass(name, styles, backend=backend, model=model, effort=effort, on_limit=on_limit,
+                                  log=log)
+        set_style(name, text)
     for k in keys:
         log(f"-- {k}\n   {briefs[k]['prompt'] if k in briefs else '(no description yet)'}")
     if dry_run:

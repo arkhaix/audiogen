@@ -4,6 +4,8 @@ A bundle is a zip of the pipeline code, the prompts and schemas, and one serial'
 and its images, plus bundle.json. bundle.json names the job and its CLI steps and holds a manifest of every file in
 the serial's folder, shipped or not, by SHA-256. A result is a zip of result.json and files/<path> for each file the worker
 created or changed. The app writes a file back only when its copy still has the hash the worker started from.
+A bundle also carries the SHARED files, which belong to the library and not to a serial, and a result brings back
+the ones the worker changed, as shared/<name>, under the same rule.
 The app keeps a media mirror of the audio the library names by a path on a node: Breeze takes and cast candidates.
 A worker sends the mirror every take and candidate its node made, one request per file, and fetches from it the takes
 another node made, so no job needs one node's files. A result may also hold media/<path>, which is how a worker sent
@@ -32,8 +34,10 @@ NOT_DEPLOYED = ("*/__pycache__/*", "*.pyc", "*/._*")
 NOT_CODE = (*NOT_DEPLOYED, "serial_audio/web/static/*")
 # the looks and the images are here because each of their files is written whole, with library.replace_yaml
 RESUMABLE = ("chapters/*/breeze_takes.json", "chapters/*/*.log", "voices/_briefs.yaml", "images/_briefs.yaml",
-             "images/*/*.yaml", *NOT_SHIPPED[1:], "bible/looks.yaml", "bible/settings.yaml",
+             "images/_styles.yaml", "images/*/*.yaml", *NOT_SHIPPED[1:], "bible/looks.yaml", "bible/settings.yaml",
              "chapters/*/look_pass.json")
+# the library's own files, in the library folder beside the serials: the image styles every serial paints in
+SHARED = ("_styles.yaml",)
 MEDIA_SUFFIXES = {".flac", ".wav", ".opus", ".ogg", ".mp3", ".m4a"}
 # what the mirror keeps: audio, and the Drama 3 voice file of a Qwen cast candidate
 MIRROR_SUFFIXES = MEDIA_SUFFIXES | {".safetensors"}
@@ -389,8 +393,9 @@ def build_bundle(slug: str, info: dict, root: Path = lib.ROOT) -> bytes:
     info: what bundle.json carries besides the manifest: job, stage, steps, class.
     root: the repository root holding the code and library/.
     Returns the zip bytes. The manifest gives each shipped file the hash of the bytes the zip holds, also when the
-    file changes during the call, and it leaves out a file that is gone by the time it is read. Raises
-    ExchangeError when the serial folder is missing.
+    file changes during the call, and it leaves out a file that is gone by the time it is read. bundle.json has
+    the hash of each SHARED file the library has under "shared". Raises ExchangeError when the serial folder is
+    missing.
     """
     folder = root / "library" / slug
     if not (folder / "serial.yaml").is_file():
@@ -410,7 +415,15 @@ def build_bundle(slug: str, info: dict, root: Path = lib.ROOT) -> bytes:
                 continue
             files[rel] = hashlib.sha256(data).hexdigest()
             z.writestr(f"library/{slug}/{rel}", data)
-        meta = {**info, "slug": slug, "code": code_version(root),
+        held = {}
+        for name in SHARED:
+            try:
+                data = (root / "library" / name).read_bytes()
+            except FileNotFoundError:
+                continue
+            held[name] = hashlib.sha256(data).hexdigest()
+            z.writestr(f"library/{name}", data)
+        meta = {**info, "slug": slug, "code": code_version(root), "shared": held,
                 "manifest": {rel: {"sha256": h, "shipped": rel in shipped} for rel, h in files.items()}}
         z.writestr(BUNDLE_FILE, json.dumps(meta, ensure_ascii=False, indent=1))
     return buf.getvalue()
@@ -432,20 +445,40 @@ def changes(folder: Path, before: dict[str, dict]) -> dict[str, dict]:
     return out
 
 
-def build_result(folder: Path, info: dict, changed: dict[str, dict], media: list[str] | None = None) -> bytes:
-    """The result zip: result.json with info and the change list, files/<path> for each changed file, and
-    media/<mirror path> for each node path in media."""
+def shared_changes(library: Path, before: dict[str, str]) -> dict[str, dict]:
+    """The SHARED files that are new or differ from the ones the bundle carried.
+
+    library: the worker's library folder, which holds its copy of the serial's folder.
+    before: bundle.json's "shared", {name: sha256}.
+    Returns {name: {"base": the app's hash when the bundle was made or None, "sha256": the new hash}}.
+    """
+    out = {}
+    for name in SHARED:
+        path = library / name
+        if path.is_file() and sha256_file(path) != before.get(name):
+            out[name] = {"base": before.get(name), "sha256": sha256_file(path)}
+    return out
+
+
+def build_result(folder: Path, info: dict, changed: dict[str, dict], media: list[str] | None = None,
+                 shared: dict[str, dict] | None = None) -> bytes:
+    """The result zip: result.json with info and the change list, files/<path> for each changed file,
+    media/<mirror path> for each node path in media, and shared/<name> for each file of shared, the answer of
+    shared_changes for the library folder that holds folder."""
     buf = io.BytesIO()
     kept = []
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for rel in sorted(changed):
             z.write(folder / rel, f"files/{rel}")
+        for name in sorted(shared or {}):
+            z.write(folder.parent / name, f"shared/{name}")
         for raw in sorted(set(media or [])):
             rel = mirror_rel(raw)
             if rel and Path(raw).is_file():
                 z.write(raw, f"media/{rel}")
                 kept.append(rel)
-        z.writestr(RESULT_FILE, json.dumps({**info, "changes": changed, "media": kept}, ensure_ascii=False, indent=1))
+        z.writestr(RESULT_FILE, json.dumps({**info, "changes": changed, "shared": shared or {}, "media": kept},
+                                           ensure_ascii=False, indent=1))
     return buf.getvalue()
 
 
@@ -462,6 +495,15 @@ def read_result(data: bytes) -> tuple[dict, zipfile.ZipFile]:
         if (not isinstance(change, dict) or not isinstance(change.get("sha256"), str)
                 or not isinstance(change.get("base"), (str, type(None)))):
             raise ExchangeError(f"result.json lists {rel!r} without its hashes")
+    shared = info.get("shared")
+    if shared is not None and not isinstance(shared, dict):
+        raise ExchangeError("result.json has a list of the library's own files that is not one")
+    for name, change in (shared or {}).items():
+        if name not in SHARED:
+            raise ExchangeError(f"result.json lists {name!r}, which is not a file of the library's own")
+        if (not isinstance(change, dict) or not isinstance(change.get("sha256"), str)
+                or not isinstance(change.get("base"), (str, type(None)))):
+            raise ExchangeError(f"result.json lists {name!r} without its hashes")
     media = info.get("media")
     if media is not None and (not isinstance(media, list) or not all(isinstance(m, str) for m in media)):
         raise ExchangeError("result.json has a media list that is not a list of paths")
@@ -479,7 +521,8 @@ def apply_result(slug: str, info: dict, z: zipfile.ZipFile, *, success: bool, co
     media_dir: the media mirror. None skips the result's media.
     root: the repository root holding library/.
     Returns {"applied", "unchanged", "conflicts", "held"}, each a list of paths, and "media", the number of media
-    files written. Writes each file atomically.
+    files written. Writes each file atomically. A SHARED file is written whether or not the job succeeded, and
+    the lists name it as ../<name>.
     Raises ExchangeError on a bad path or a file whose bytes do not match its hash, before writing anything.
     """
     # Check every file before writing any
@@ -496,12 +539,23 @@ def apply_result(slug: str, info: dict, z: zipfile.ZipFile, *, success: bool, co
             raise ExchangeError(f"{rel} is listed but missing from the archive") from None
         if hashlib.sha256(data).hexdigest() != change.get("sha256"):
             raise ExchangeError(f"{rel} does not match its hash")
-        plan.append((rel, change, target, data))
+        plan.append((rel, change, target, data, conflicts_dir / rel, success or _matches(rel, RESUMABLE)))
+    for name, change in sorted((info.get("shared") or {}).items()):
+        if name not in SHARED:
+            raise ExchangeError(f"bad path {name!r}")
+        try:
+            data = z.read(f"shared/{name}")
+        except KeyError:
+            raise ExchangeError(f"{name} is listed but missing from the archive") from None
+        if hashlib.sha256(data).hexdigest() != change.get("sha256"):
+            raise ExchangeError(f"{name} does not match its hash")
+        # every SHARED file is written whole, as the RESUMABLE ones are
+        plan.append((f"../{name}", change, folder.parent / name, data, conflicts_dir / name, True))
 
     # Library files
     report = {"applied": [], "unchanged": [], "conflicts": [], "held": []}
-    for rel, change, target, data in plan:
-        if not success and not _matches(rel, RESUMABLE):
+    for rel, change, target, data, keep, wanted in plan:
+        if not wanted:
             report["held"].append(rel)
             continue
         current = sha256_file(target) if target.is_file() else None
@@ -509,7 +563,6 @@ def apply_result(slug: str, info: dict, z: zipfile.ZipFile, *, success: bool, co
             report["unchanged"].append(rel)
             continue
         if current != change.get("base"):
-            keep = conflicts_dir / rel
             keep.parent.mkdir(parents=True, exist_ok=True)
             keep.write_bytes(data)
             report["conflicts"].append(rel)
