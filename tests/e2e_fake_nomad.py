@@ -515,6 +515,32 @@ def inside(slug: str) -> int:
     check((voices / "captain.wav").is_file() and (voices / "captain.wav").read_bytes() == wav(pcm[2]),
           "the voice's clip comes from the mirror")
 
+    # A voice copy runs on the app's machine too, and files a voice of another serial here with that serial's clip
+    theirs = lib.serial_dir("other-demo") / "voices"
+    lib.save_serial("other-demo", {"title": "Other Demo"})
+    theirs.mkdir(parents=True, exist_ok=True)
+    (theirs / "narrator.wav").write_bytes(wav(pcm[1]))
+    lib.save_yaml(theirs / "narrator.yaml", {
+        "id": "narrator", "character_id": None, "status": "approved", "engine": "breeze", "instruct": "A calm voice.",
+        "sample_text": "The tide went out.", "seed": 2001, "clip": "narrator.wav", "chosen": 0,
+        "candidates": [{"seed": 2001, "clip": far_path("breeze", "cast", "other-demo", "narrator_s2001.wav"),
+                        "score": 1.0}]})
+    dispatched = len(fake.children)
+    job = submit("copy-voice", {"slug": slug, "character": "narrator", "from": "other-demo", "seed": 2001})
+    check(run_until(finished(job), 60), "voice copy finished")
+    check(job["status"] == "done" and len(fake.children) == dispatched and not job.get("nomad"),
+          f"the voice copy ran here ({job['status']}, note {job.get('note')}, exit {job.get('exit_code')})")
+    filed = lib.load_yaml(voices / "narrator.yaml") or {}
+    check((filed.get("seed"), filed.get("status"), (filed.get("copied_from") or {}).get("slug"))
+          == (2001, "approved", "other-demo"), f"the copy filed the other serial's voice ({filed})")
+    check((voices / "narrator.wav").is_file() and (voices / "narrator.wav").read_bytes() == wav(pcm[1])
+          and lib.load_serial(slug).get("narrator_voice_id") == "narrator",
+          "the serial narrates with the other serial's clip")
+    job = submit("copy-voice", {"slug": slug, "character": "narrator", "from": "other-demo", "seed": 9})
+    check(run_until(finished(job), 60) and job["status"] == "failed"
+          and "is filed from seed 2001 now, not from seed 9" in log(job),
+          f"a copy of a voice that was filed again since it was chosen fails and says so ({job['status']})")
+
     # Two breeze jobs queued together run in one task: the worker of the first is handed the second with its result
     dispatched = len(fake.children)
     pair = m.submit([{"kind": "render", "params": {"slug": slug, "chapter": 5}},

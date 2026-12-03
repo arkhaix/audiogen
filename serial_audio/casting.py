@@ -16,6 +16,7 @@ from __future__ import annotations
 import array
 import difflib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -91,6 +92,18 @@ def narrator_record(slug: str, serial: dict) -> dict:
             "description": description, "voice_brief": brief, "facts": []}
 
 
+def has_voice(serial: dict, cid: str, character: dict) -> bool:
+    """Whether a character of the bible has a voice.
+
+    serial: the serial.yaml record.
+    cid: the character's id.
+    character: its bible entry.
+    Returns True for a character with a voice of its own. Also True for the character of the id NARRATOR_ID, the
+    narrator of a first-person serial that the text doesn't name, when the serial's narrator voice is that id.
+    """
+    return bool(character.get("voice_id")) or (cid == NARRATOR_ID and serial.get("narrator_voice_id") == NARRATOR_ID)
+
+
 def characters_needing_voices(serial: dict, bible: dict, only: list[str] | None = None) -> list[str]:
     """Ids to cast: the narrator first when the serial needs one, then every uncast character the policy
     covers who has spoken (silent recurring characters wait until they speak), or exactly `only`."""
@@ -101,7 +114,7 @@ def characters_needing_voices(serial: dict, bible: dict, only: list[str] | None 
     for cid, c in bible["characters"].items():
         if only and cid not in only:
             continue
-        if c.get("voice_id"):
+        if has_voice(serial, cid, c):
             continue
         if only or (c.get("importance") in wanted and c.get("speaks", True)):
             out.append(cid)
@@ -112,7 +125,7 @@ def deferred_characters(serial: dict, bible: dict) -> list[str]:
     """Policy-covered characters without a voice who have not spoken yet."""
     wanted = set(serial.get("casting_policy", {}).get("dedicated_voice_for", ["major", "recurring"]))
     return [cid for cid, c in bible["characters"].items()
-            if not c.get("voice_id") and c.get("importance") in wanted and not c.get("speaks", True)]
+            if not has_voice(serial, cid, c) and c.get("importance") in wanted and not c.get("speaks", True)]
 
 
 def casting_records(slug: str, serial: dict, bible: dict, ids: list[str]) -> dict[str, dict]:
@@ -445,18 +458,68 @@ def file_voice(slug: str, cid: str, brief: dict, candidates: list[dict], chosen:
     return record
 
 
-def pick_voice(slug: str, cid: str, *, seed: int | None = None, approve: bool = True) -> dict:
-    """Re-file a cast voice from another of its candidates (by seed), and/or mark it approved."""
+def is_candidate(slug: str, cid: str, seed: int, clip: str) -> bool:
+    """Whether a path is where a Breeze cast writes a candidate.
+
+    slug: the serial.
+    cid: the voice's id.
+    seed: the candidate's seed.
+    clip: the path on the node that designed the candidate, in that node's path style.
+    Returns True for an absolute path without ".." that ends in breeze/cast/<slug>/<cid>_s<seed>.wav, or in the
+    numbered name a node gives a second file of that seed.
+    """
+    parts = re.split(r"[\\/]+", clip)
+    rooted = clip.startswith("/") or re.match(r"[A-Za-z]:[\\/]", clip) is not None
+    return (rooted and ".." not in parts and parts[-4:-1] == ["breeze", "cast", slug]
+            and re.fullmatch(rf"{re.escape(cid)}_s{seed}(_\d+)?\.wav", parts[-1]) is not None)
+
+
+def pick_voice(slug: str, cid: str, *, seed: int | None = None, approve: bool = True,
+               replaced_at: str | None = None, clip: str | None = None) -> dict:
+    """Re-file a cast voice from another of its candidates (by seed), and/or mark it approved.
+
+    replaced_at: with seed, the earlier round to take the candidate from, by the time its history entry says it
+        was replaced, because two rounds can have a candidate of one seed. None takes the current round's
+        candidate first. Raises ValueError when no round of that time has the seed.
+    clip: with seed and without replaced_at, a candidate that a Breeze cast of this voice designed and that the
+        record doesn't list, by its path on the node that designed it. It is filed as a round of its own, with the
+        description and the sample line that voices/_briefs.yaml has for the voice. Raises ValueError when the
+        path is not such a candidate, when the record lists the clip, and when the serial has no brief for the
+        voice. Raises FileNotFoundError when neither this machine nor the app's media mirror holds the clip.
+    """
     path = lib.serial_dir(slug) / "voices" / f"{cid}.yaml"
     record = lib.load_yaml(path)
     if record is None:
         raise FileNotFoundError(f"no cast voice for {cid}")
     chosen = record["chosen"]
     batch = record
-    if seed is not None:
+    if clip is not None:
+        if seed is None or replaced_at:
+            raise ValueError("a candidate that the record doesn't list is named by its seed and its clip alone")
+        if not is_candidate(slug, cid, seed, clip):
+            raise ValueError(f"{clip} is not a Breeze candidate of {cid} with seed {seed} in {slug}")
+        rounds = [record] + (record.get("history") or [])
+        if any(c.get("clip") == clip for b in rounds for c in b.get("candidates") or []):
+            raise ValueError(f"the record of {cid} lists {clip}, so pick that candidate by its seed")
+        brief = (lib.load_yaml(lib.serial_dir(slug) / "voices" / "_briefs.yaml", {}) or {}).get(cid) or {}
+        if not brief.get("instruct") or not brief.get("sample_text"):
+            raise ValueError(f"{slug} has no brief for {cid} in voices/_briefs.yaml, so the line the clip says is "
+                             f"not known")
+        held = held_file(clip)
+        if held is not None:
+            # no record names the clip until this pick is saved, and a prune of the mirror keeps a young file
+            held.touch()
+        batch, chosen = {"instruct": brief["instruct"], "sample_text": brief["sample_text"], "engine": "breeze",
+                         "candidates": [{"seed": seed, "clip": clip}]}, 0
+    elif seed is not None:
         # the current batch first, then earlier casts kept under history (their clips are still on disk)
         batches = [record] + list(reversed(record.get("history") or []))
+        if replaced_at:
+            batches = [h for h in record.get("history") or [] if h.get("replaced_at") == replaced_at]
         found = next(((b, i) for b in batches for i, c in enumerate(b["candidates"]) if c["seed"] == seed), None)
+        if found is None and replaced_at:
+            raise ValueError(f"{cid} has no earlier round that was replaced at {replaced_at} with a candidate of "
+                             f"seed {seed}")
         if found is None:
             seeds = [c["seed"] for b in batches for c in b["candidates"]]
             raise ValueError(f"{cid} has no candidate with seed {seed}; seeds: {seeds}")
@@ -465,14 +528,13 @@ def pick_voice(slug: str, cid: str, *, seed: int | None = None, approve: bool = 
     new = file_voice(slug, cid, brief, batch["candidates"], chosen, engine=batch.get("engine") or "qwen")
     new["status"] = "approved" if approve else record["status"]
     new["created_at"] = batch.get("created_at", new["created_at"])
-    if batch.get("asr"):
-        new["asr"] = batch["asr"]
+    for key in ("asr", "copied_from"):
+        if batch.get(key):
+            new[key] = batch[key]
     history = [h for h in (record.get("history") or []) if h is not batch]
     if batch is not record:
-        old = {k: record.get(k) for k in BATCH_KEYS}
-        old["replaced_at"] = lib.now_iso()
-        old["why_replaced"] = f"re-filed seed {seed} from an earlier cast"
-        history.append(old)
+        history.append(_earlier(record, f"re-filed seed {seed} from "
+                                        f"{'a cast the record did not keep' if clip else 'an earlier cast'}"))
     new["history"] = history
     lib.save_yaml(path, new)
     bible = lib.load_bible(slug)
@@ -480,6 +542,125 @@ def pick_voice(slug: str, cid: str, *, seed: int | None = None, approve: bool = 
         bible["characters"][cid]["voice_status"] = new["status"]
         lib.save_bible(slug, bible)
     return new
+
+
+def _earlier(record: dict, why: str | None = None) -> dict:
+    """The batch a voice record is filed from, as the entry its history gets when another voice replaces it.
+
+    record: the voice record.
+    why: why the voice is replaced, which is kept with it.
+    """
+    old = {k: record.get(k) for k in BATCH_KEYS}
+    if record.get("copied_from"):
+        old["copied_from"] = record["copied_from"]
+    old["replaced_at"] = lib.now_iso()
+    if why:
+        old["why_replaced"] = why
+    return old
+
+
+def mark_filed(slug: str, serial: dict, bible: dict, cid: str, status: str) -> None:
+    """Records in serial.yaml and the bible that a voice is filed under an id.
+
+    slug: the serial.
+    serial, bible: its serial.yaml record and its bible, which are changed in place.
+    cid: the voice's id, NARRATOR_ID or a character of the bible.
+    status: the voice's status.
+    Saves serial.yaml or the bible only when this changes it. The narrator's voice becomes the serial's narrator
+    voice. A character gets the voice and its status, and the character who narrates the serial also becomes its
+    narrator voice when the serial has none.
+    """
+    if cid == NARRATOR_ID:
+        if serial.get("narrator_voice_id") != NARRATOR_ID:
+            serial["narrator_voice_id"] = NARRATOR_ID
+            lib.save_serial(slug, serial)
+        return
+    character = bible["characters"][cid]
+    if (character.get("voice_id"), character.get("voice_status")) != (cid, status):
+        character.update(voice_id=cid, voice_status=status)
+        lib.save_bible(slug, bible)
+    nar = serial.get("narration") or {}
+    if nar.get("narrator_character_id") == cid and not serial.get("narrator_voice_id"):
+        serial["narrator_voice_id"] = cid
+        lib.save_serial(slug, serial)
+
+
+def copy_voice(slug: str, cid: str, source: str, voice: str, *, seed: int | None = None, note: str | None = None,
+               log=print) -> dict:
+    """Files a voice of one serial as a voice of another serial, or as another voice of the same one.
+
+    slug: the serial that gets the voice.
+    cid: the id the voice gets there, NARRATOR_ID or a character of that serial's bible.
+    source: the serial that has the voice.
+    voice: the voice's id in source.
+    seed: the seed the voice has to be filed from in source. None copies the voice whatever its seed.
+    note: why the voice that cid has is replaced, which is kept with that voice.
+    log: receives one line.
+    Returns the record of cid, which is saved. It is the source's record without its history, with the source's
+    clip and status, and names the source under copied_from. The voice that cid had moves into the record's
+    history, as in a recast. When cid has this voice from an earlier copy, the record stays as it is. Raises
+    ValueError when source has no such voice, has it from another seed, or would get it again from its next
+    cast for everyone, when the two are one voice, when cid is not a character of the serial, and for a narrator
+    in a serial that a character other than NARRATOR_ID narrates. Raises FileNotFoundError when slug is not a
+    serial or the source's clip is missing.
+    """
+    # Read the source
+    if (source, voice) == (slug, cid):
+        raise ValueError(f"{cid} of {slug} can't be copied to itself")
+    theirs = lib.load_yaml(lib.serial_dir(source) / "voices" / f"{voice}.yaml")
+    if not isinstance(theirs, dict) or not theirs.get("clip"):
+        raise ValueError(f"{source} has no voice {voice}")
+    if seed is not None and theirs.get("seed") != seed:
+        raise ValueError(f"{voice} of {source} is filed from seed {theirs.get('seed')} now, not from seed {seed}")
+    # a cast for everyone names no voice, so no wait keeps it from filing this one during the copy
+    if voice in characters_needing_voices(lib.load_serial(source), lib.load_bible(source)):
+        raise ValueError(f"the bible of {source} doesn't give {voice} its voice, so the next cast there files the "
+                         f"voice again. Copy it after that cast")
+    clip_src = lib.serial_dir(source) / "voices" / theirs["clip"]
+    if not clip_src.is_file():
+        raise FileNotFoundError(f"the clip of {voice} in {source} is missing: {clip_src}")
+    clip = clip_src.read_bytes()
+
+    # Check the id
+    serial = lib.load_serial(slug)
+    bible = lib.load_bible(slug)
+    who = (serial.get("narration") or {}).get("narrator_character_id")
+    if cid == NARRATOR_ID and who and who != NARRATOR_ID:
+        raise ValueError(f"{who} narrates {slug}, so copy the voice to that character")
+    if cid != NARRATOR_ID and cid not in bible["characters"]:
+        raise ValueError(f"{slug} has no character {cid}")
+
+    # File the copy
+    voices_dir = lib.serial_dir(slug) / "voices"
+    path = voices_dir / f"{cid}.yaml"
+    previous = lib.load_yaml(path)
+    came = (previous or {}).get("copied_from") or {}
+    held = voices_dir / str((previous or {}).get("clip") or "")
+    if ((came.get("slug"), came.get("id")) == (source, voice) and held.is_file() and held.read_bytes() == clip
+            and all(previous.get(k) == theirs.get(k) for k in ("seed", "created_at", "sample_text"))):
+        record = previous
+        log(f"{cid}: has the voice of {voice} in {source} already, seed {record.get('seed')}")
+    else:
+        voices_dir.mkdir(parents=True, exist_ok=True)
+        clip_dst = voices_dir / f"{cid}{clip_src.suffix}"
+        clip_dst.write_bytes(clip)
+        record = {k: v for k, v in theirs.items() if k not in ("history", "drama3_voice", "comfy_voice")}
+        record.update(id=cid, character_id=None if cid == NARRATOR_ID else cid, clip=clip_dst.name,
+                      status=theirs.get("status") or "auto",
+                      copied_from={"slug": source, "id": voice, "at": lib.now_iso()})
+        drama3 = lib.serial_dir(source) / "voices" / str(theirs.get("drama3_voice") or "")
+        if drama3.is_file():
+            shutil.copy2(drama3, voices_dir / f"{cid}.safetensors")
+            record.update(drama3_voice=f"{cid}.safetensors", comfy_voice=f"{slug}/{cid}.safetensors")
+        history = list((previous or {}).get("history") or [])
+        if previous:
+            history.append(_earlier(previous, note or f"replaced by the voice of {voice} in {source}"))
+        if history:
+            record["history"] = history
+        lib.save_yaml(path, record)
+        log(f"{cid}: now the voice of {voice} in {source}, seed {record.get('seed')}, status {record['status']}")
+    mark_filed(slug, serial, bible, cid, record["status"])
+    return record
 
 
 def cast(slug: str, *, only: list[str] | None = None, candidates: int = 3, seed0: int = 1000, backend="auto",
@@ -589,23 +770,9 @@ def cast(slug: str, *, only: list[str] | None = None, candidates: int = 3, seed0
                             else "review")
         record["asr"] = asr
         if previous:
-            old = {k: previous.get(k) for k in BATCH_KEYS}
-            old["replaced_at"] = lib.now_iso()
-            if note:
-                old["why_replaced"] = note
-            record["history"] = (previous.get("history") or []) + [old]
+            record["history"] = (previous.get("history") or []) + [_earlier(previous, note)]
         lib.save_yaml(record_path, record)
-        if cid == NARRATOR_ID:
-            serial["narrator_voice_id"] = NARRATOR_ID
-            lib.save_serial(slug, serial)
-        else:
-            bible["characters"][cid]["voice_id"] = cid
-            bible["characters"][cid]["voice_status"] = record["status"]
-            lib.save_bible(slug, bible)
-            nar = serial.get("narration") or {}
-            if nar.get("narrator_character_id") == cid and not serial.get("narrator_voice_id"):
-                serial["narrator_voice_id"] = cid
-                lib.save_serial(slug, serial)
+        mark_filed(slug, serial, bible, cid, record["status"])
         log(f"   {cid}: chose seed {cands[chosen]['seed']} (match {cands[chosen]['score']:.2f}) -> voices/{cid}.yaml")
         records.append(record)
     if failure:

@@ -68,6 +68,8 @@ CHECK_RETAKES = 2
 NAME_RETAKES = 5
 RETAKE_FLOOR = 8
 RETAKE_SHARE = 0.125
+# whether a render hears each take with Parakeet while breeze-server makes the next one
+HEAR_AHEAD = machine.HEAR_AHEAD
 LONG_LINE = 60
 PIECE_WORDS = 40
 PIECE_GAP = 0.25
@@ -850,7 +852,8 @@ def retake_ceiling(spoken: int) -> int:
 
 
 def retake_flagged(folder: Path, lines: list[dict], bible: dict, saved: dict, made: list[str], again, *, save,
-                   comfy_url: str, log, rounds: int = CHECK_RETAKES, name_rounds: int = NAME_RETAKES) -> dict:
+                   comfy_url: str, log, rounds: int = CHECK_RETAKES, name_rounds: int = NAME_RETAKES,
+                   early: dict | None = None) -> dict:
     """Checks a render's takes before the join and replaces the ones the check flags.
 
     folder: the chapter folder. Its take_check.json gets the entry of every take in made, and each voice's baseline.
@@ -868,6 +871,7 @@ def retake_flagged(folder: Path, lines: list[dict], bible: dict, saved: dict, ma
     rounds: how many rounds a flagged line gets, over every render of its take, while its take is not flagged for
         a name.
     name_rounds: how many it gets while its take is flagged for a name.
+    early: {line: entry} for the takes that a takecheck.Ahead heard while they were made. They are not heard again.
     Returns {"replaced", "findings", "left"}: the lines whose take was replaced, the voice findings from
     takecheck.voice_findings, and the flagged lines that the render's ceiling left for a later render. A new take
     replaces the old one only when takecheck.better ranks it above. A line goes on from the round its retake_rounds
@@ -891,7 +895,10 @@ def retake_flagged(folder: Path, lines: list[dict], bible: dict, saved: dict, ma
         check = dict(engine=engine, comfy_url=comfy_url, log=log, folder=folder, saved=saved)
         record = dict(takes=saved, lines=lines, bible=bible)
         log(f"   checking the {len(made)} take{'' if len(made) == 1 else 's'} with Parakeet before the join...")
-        results = takecheck.check_entries({k: saved[k] for k in made}, lines, bible, **check)
+        known = sum(takecheck.for_take((early or {}).get(k), saved[k]) for k in made)
+        if known:
+            log(f"   {known} of them {'was' if known == 1 else 'were'} heard while the takes were made")
+        results = takecheck.check_entries({k: saved[k] for k in made}, lines, bible, early=early, **check)
         takecheck.save_entries(folder, results, engine, **record)
 
         # Voice findings
@@ -1243,7 +1250,9 @@ def render_breeze(slug: str, number: int, *, seed: int | None = None, comfy_url:
     runner: "cpp" or "comfyui". None uses the chapter's last runner on a join-only run, else serial.yaml
         breeze_runner, else cpp.
     Returns the chapter's render record. Under breeze-server with Parakeet, a new take that the transcript check
-    flags is taken again before the join (retake_flagged). A saved take that an earlier check flagged goes through
+    flags is taken again before the join (retake_flagged). While HEAR_AHEAD is on and a process serves the
+    recognizer, each new take is heard while breeze-server makes the next one, so that check hears only the takes
+    that are left. A saved take that an earlier check flagged goes through
     the same check and rounds, and stays unless a new take is closer to the line. A join-only run takes nothing
     again. New takes are then checked against the script with this machine's speech
     recognizer (asr.choose), and the result, or why the check was skipped, is stored under render.check. Raises ComfyError when the runner cannot start, a take
@@ -1316,6 +1325,8 @@ def render_breeze(slug: str, number: int, *, seed: int | None = None, comfy_url:
     # Takes
     generated_seconds = 0.0
     if stale or retry:
+        from . import takecheck
+        ahead = None
         via = "breeze-server" if runner == "cpp" else "ComfyUI"
         if runner == "comfyui":
             client = ComfyClient(comfy_url, output_dir=COMFY_OUTPUT)
@@ -1335,6 +1346,8 @@ def render_breeze(slug: str, number: int, *, seed: int | None = None, comfy_url:
             take_dir = COMFY_OUTPUT / "breeze" / slug / stem / "cpp"
             take_dir.mkdir(parents=True, exist_ok=True)
             wavs = {v: Path(r["ref"]).read_bytes() for v, r in refs.items()} if server else {}
+            if server is not None and stale and HEAR_AHEAD:
+                ahead = takecheck.hear_ahead(comfy_url, log, folder)
             start = last_report = time.time()
             for done, (i, voice, text, direction, vseed, key) in enumerate(stale, 1):
                 t0 = time.time()
@@ -1358,6 +1371,8 @@ def render_breeze(slug: str, number: int, *, seed: int | None = None, comfy_url:
                         secs = len(got["pcm"]) / 2 / server.sample_rate
                         log(f"   warning: line {i} kept a {secs:.1f} s take after {got['tries']} tries; listen to it")
                 save_takes(takes_path, saved, runner)
+                if ahead is not None:
+                    ahead.add(str(i), saved[str(i)])
                 now = time.time()
                 if done == 1:
                     log(f"   first take done in {now - t0:.0f} s")
@@ -1381,9 +1396,12 @@ def render_breeze(slug: str, number: int, *, seed: int | None = None, comfy_url:
                     return {"key": key, "file": str(file), **take_fields(got), **({"pieces": pieces} if pieces > 1 else {})}
 
                 checked = retake_flagged(folder, lines, bible, saved, list(by_line), again, comfy_url=comfy_url,
-                                         log=log, save=lambda: save_takes(takes_path, saved, runner))
+                                         log=log, save=lambda: save_takes(takes_path, saved, runner),
+                                         early=ahead.finish() if ahead is not None else None)
                 findings = checked["findings"]
         finally:
+            if ahead is not None:
+                ahead.finish()
             if server is not None:
                 server.__exit__(None, None, None)
             else:

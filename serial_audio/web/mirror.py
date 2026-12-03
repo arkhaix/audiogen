@@ -2,7 +2,7 @@
 
 backup() writes a snapshot archive of everything but the audio and the images, and copies new or changed audio and
 images beside it.
-publish() copies each rendered chapter to <folder>/<serial title>/<NNN> - <chapter title>.opus, the layout of an
+publish() copies each rendered chapter to <folder>/<serial name>/<NNN> - <chapter title>.opus, the layout of an
 audiobook player that reads one folder per book. Mirror runs both on a schedule beside the web app. Neither writes
 to the library. Standard library only.
 """
@@ -144,9 +144,21 @@ def backup(library: Path, dest: Path, extra: dict[str, Path] | None = None, keep
             "images_copied": copied["images"], "removed": len(old)}
 
 
+def _made_for(slug: str, dest: Path) -> Path | None:
+    """The folder under dest whose record says _publish_serial made it for the serial, or None."""
+    for path in sorted(dest.iterdir()):
+        try:
+            if json.loads((path / RECORD).read_text(encoding="utf-8")).get("slug") == slug:
+                return path
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
 def _publish_serial(slug: str, dest: Path) -> int:
     """Copies one serial's rendered chapters into its folder under dest. Returns how many it copied.
 
+    The folder it made for the serial under another name, before the serial got or lost a short title, is renamed.
     Raises MirrorError when the folder exists and this function did not make it for this serial.
     """
     serial = views._yaml(lib.serial_dir(slug) / "serial.yaml", {}) or {}
@@ -157,6 +169,9 @@ def _publish_serial(slug: str, dest: Path) -> int:
         return 0
     folder = dest / views.book_folder(serial, slug)
     record_path = folder / RECORD
+    earlier = None if folder.exists() else _made_for(slug, dest)
+    if earlier is not None:
+        os.replace(earlier, folder)
     if folder.exists() and not record_path.is_file():
         raise MirrorError(f"{folder} exists and this app did not make it")
     record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.is_file() else {"slug": slug, "chapters": {}}
@@ -187,7 +202,8 @@ def _publish_serial(slug: str, dest: Path) -> int:
 
 
 def publish(dest: Path, skip: Iterable[str] = ()) -> dict:
-    """Copies every rendered chapter to dest/<serial title>/<NNN> - <chapter title>.<suffix>.
+    """Copies every rendered chapter to dest/<serial name>/<NNN> - <chapter title>.<suffix>, where the serial's
+    name is its short title, else its title.
 
     dest: the folder an audiobook player, or the tool that syncs to it, reads. It must exist and hold something,
         which shows that its disk is mounted.

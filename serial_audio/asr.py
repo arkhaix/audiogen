@@ -4,12 +4,13 @@ Two recognizers. "qwen3" is Qwen3-ASR in ComfyUI, one prompt per file, so the fi
 folder. "parakeet" is NVIDIA Parakeet TDT 0.6B v2 through sherpa-onnx, which parakeet_asr.py runs on the CPU under
 the audio Python, with no ComfyUI. A process that hears with Parakeet starts one parakeet_asr.py that serves all its
 jobs, so the models load once. Under a worker that keeps processes up between jobs (kept.py), that process outlives
-this one and serves the next job's steps too.
+this one and serves the next job's steps too. The child hears up to PARAKEET_AT_ONCE files of a job at the same time.
 """
 from __future__ import annotations
 
 import atexit
 import json
+import os
 import queue
 import re
 import secrets
@@ -36,6 +37,8 @@ _LOADS: dict[tuple, tuple[set[str], dict[str, str]]] = {}
 QWEN3_MODEL = "qwen3_asr_1.7b_bf16.safetensors"
 PARAKEET_SCRIPT = Path(__file__).with_name("parakeet_asr.py")
 PARAKEET_THREADS = 4
+# the most files of one job that Parakeet's child hears at the same time
+PARAKEET_AT_ONCE = max(1, min(8, os.cpu_count() or 1))
 FILE_TIMEOUT = 300
 LOAD_TIMEOUT = 600
 IMPORT_TIMEOUT = 120
@@ -134,6 +137,11 @@ def serving() -> _Served | None:
         _served = None
         _serve_starts = SERVE_STARTS
     return _served
+
+
+def served() -> bool:
+    """Whether a parakeet_asr.py serves this process's jobs. Starts one when serving() would. Never raises."""
+    return serving() is not None
 
 
 def _start_serving() -> _Served:
@@ -375,7 +383,7 @@ def _parakeet(files: list[Path], blocks: tuple[str, ...]) -> Iterator[tuple[int,
     are left when none serves or the serving process ends early."""
     extras = extra_blocks() if set(blocks) & set(EXTRA_MODELS) else set()
     job = {"model": str(machine.PARAKEET_MODEL), "files": [str(f) for f in files], "threads": PARAKEET_THREADS,
-           "blocks": [b for b in blocks if b not in EXTRA_MODELS or b in extras],
+           "at_once": PARAKEET_AT_ONCE, "blocks": [b for b in blocks if b not in EXTRA_MODELS or b in extras],
            **{b: str(getattr(machine, EXTRA_MODELS[b][0])) for b in sorted(extras)}}
     heard = 0
     served = serving()

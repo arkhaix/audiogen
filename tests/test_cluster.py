@@ -266,7 +266,7 @@ class SchedulingTest(unittest.TestCase):
         # so of these it waits only for a say-as.
         self.assertTrue(conflicts(job("render", chapters=[7]), job("cast")))
         self.assertTrue(conflicts(job("check-takes", chapters=[7]), job("cast")))
-        for kind in ("cast", "bios", "pick-voice", "voice-effect"):
+        for kind in ("cast", "bios", "pick-voice", "copy-voice", "voice-effect"):
             self.assertFalse(conflicts(job("screenplay", chapters=[7]), job(kind)), kind)
             self.assertTrue(conflicts(job("render", chapters=[7]), job(kind)), kind)
         self.assertTrue(conflicts(job("screenplay", chapters=[7]), job("say-as")))
@@ -363,7 +363,7 @@ class NeedsTest(unittest.TestCase):
         for kind in ("character-pass", "look-pass", "screenplay", "render", "check-takes"):
             self.assertTrue(yes(kind, [7], imp(7)), kind)
             self.assertFalse(yes(kind, [8], imp(7)), kind)
-        for kind in ("cast", "bios", "say-as", "pick-voice", "draw", "fetch"):
+        for kind in ("cast", "bios", "say-as", "pick-voice", "copy-voice", "draw", "fetch"):
             self.assertFalse(yes(kind, [7], imp(7)), kind)
         # A fetch from the site names no chapter. Only a pass that names none either needs it, because its chapter
         # was not on disk when it was queued.
@@ -387,7 +387,7 @@ class NeedsTest(unittest.TestCase):
         self.assertEqual([yes("cast", [], chars, characters=[], from_chapter=n) for n in (6, 7, 8)],
                          [False, True, True])
         self.assertFalse(yes("cast", [], chars, characters=["ann"]))
-        for kind in ("bios", "pick-voice", "say-as", "voice-effect", "say-options", "draw"):
+        for kind in ("bios", "pick-voice", "copy-voice", "say-as", "voice-effect", "say-options", "draw"):
             self.assertFalse(yes(kind, [], chars), kind)
 
         # A cast: a render and a take check need it, unless it follows the pass of a later chapter or only writes
@@ -400,8 +400,8 @@ class NeedsTest(unittest.TestCase):
                              [True, False, True, True, True, False], kind)
         for kind in ("screenplay", "character-pass", "look-pass", "cast", "bios"):
             self.assertFalse(yes(kind, [8], cast), kind)
-        # A voice pick and a voice effect: a render and a take check. A say-as: a screenplay too.
-        for made in ("pick-voice", "voice-effect", "say-as"):
+        # A voice pick, a voice copy and a voice effect: a render and a take check. A say-as: a screenplay too.
+        for made in ("pick-voice", "copy-voice", "voice-effect", "say-as"):
             self.assertEqual([yes(kind, [8], record("v", made)) for kind in ("render", "check-takes", "screenplay",
                                                                            "character-pass", "cast")],
                              [True, True, made == "say-as", False, False], made)
@@ -422,7 +422,8 @@ class NeedsTest(unittest.TestCase):
         reset = record("x", "reset-bible")
         self.assertEqual([yes(kind, [8], reset) for kind in ("character-pass", "cast", "bios", "look-pass",
                                                              "screenplay", "render", "check-takes", "draw", "say-as",
-                                                             "pick-voice", "fetch")], [True] * 8 + [False] * 3)
+                                                             "pick-voice", "copy-voice", "fetch")],
+                         [True] * 8 + [False] * 4)
 
         # Another serial, and a job that names no serial: never. Backlog work that has not started waits for every
         # other job, so no job that is not backlog work needs it. Two backlog jobs keep the rule.
@@ -839,6 +840,117 @@ class NodeChoiceTest(unittest.TestCase):
         self.m.jobs["c"]["seq"], self.m.jobs["r"]["seq"] = 1, 2
         self.assertEqual(self.m._blocker_for(self.m.jobs["r"], "breeze", []),
                          "waiting for Cast · eole, queued ahead of it on the same serial")
+
+    def test_a_voice_copy_waits_for_the_job_that_files_the_voice_it_copies(self):
+        from unittest import mock
+        from serial_audio import library as lib
+        from serial_audio.web import jobs
+
+        patch = mock.patch.object(lib, "LIBRARY", Path(self.tmp.name) / "library")
+        patch.start()
+        self.addCleanup(patch.stop)
+        for slug in ("demo", "other"):
+            lib.save_serial(slug, {"title": slug})
+
+        # Build: the job names the serial and the voice it copies, and a request that names no voice means the
+        # one of the same id. It runs on the app's machine, where the library is.
+        built = jobs.build("copy-voice", {"slug": "demo", "character": "narrator", "from": "other", "seed": 4001,
+                                          "note": " -one narrator "})
+        self.assertEqual(built["args"], ["copy-voice", "demo", "narrator", "--from", "other", "--voice", "narrator",
+                                         "--seed", "4001", "--note=-one narrator"])
+        self.assertEqual((built["title"], built["meta"], built["heavy"], built["slug"]),
+                         ("Copy voice · narrator from narrator of other",
+                          {"characters": ["narrator"], "from": "other", "voice": "narrator"}, False, "demo"))
+        within = jobs.build("copy-voice", {"slug": "demo", "character": "ann", "from": "demo", "voice": "keeper"})
+        self.assertEqual(within["args"], ["copy-voice", "demo", "ann", "--from", "demo", "--voice", "keeper"])
+        copy = {"kind": "copy-voice", **built}
+        self.assertIsNone(job_stages(copy))
+        self.assertEqual(self.m.lane(copy), "local")
+        for bad in ({"slug": "demo", "from": "other"}, {"slug": "demo", "character": "ann"},
+                    {"slug": "demo", "character": "ann", "from": "nowhere"},
+                    {"slug": "demo", "character": "ann", "from": "../other"},
+                    {"slug": "demo", "character": "ann", "from": "other", "voice": "Bad Id"},
+                    {"slug": "demo", "character": "ann", "from": "demo"},
+                    {"slug": "demo", "character": "ann", "from": "other", "seed": "x"},
+                    {"slug": "demo", "character": "ann\n", "from": "other"},
+                    {"slug": "nowhere", "character": "ann", "from": "other"}):
+            with self.assertRaises(ValueError, msg=bad):
+                jobs.build("copy-voice", bad)
+
+        # A pick of an earlier round's candidate names the round by the time it was replaced, which goes with a
+        # seed and has to read as a time.
+        at = "2026-12-01T13:20:46-05:00"
+        pick = jobs.build("pick-voice", {"slug": "demo", "character": "ann", "seed": 1001, "round": at})
+        self.assertEqual(pick["args"], ["pick-voice", "demo", "ann", "--seed", "1001", "--round", at])
+        self.assertEqual(jobs.build("pick-voice", {"slug": "demo", "character": "ann", "seed": 1001})["args"],
+                         ["pick-voice", "demo", "ann", "--seed", "1001"])
+        for bad in ({"round": at}, {"seed": 1001, "round": "--no-approve"}, {"seed": 1001, "round": at + "\n--x"}):
+            with self.assertRaises(ValueError, msg=bad):
+                jobs.build("pick-voice", {"slug": "demo", "character": "ann", **bad})
+
+        # A pick of a candidate that the record doesn't list names the clip by its path on the node that designed
+        # it. The path has to be a Breeze candidate of that voice and seed in that serial, and it goes with the
+        # seed and without a round.
+        lost = "/Users/nobody/serial-audio/output/breeze/cast/demo/ann_s8000.wav"
+        pick = jobs.build("pick-voice", {"slug": "demo", "character": "ann", "seed": 8000, "clip": lost})
+        self.assertEqual(pick["args"], ["pick-voice", "demo", "ann", "--seed", "8000", f"--clip={lost}"])
+        self.assertEqual((pick["title"], pick["meta"]),
+                         ("Approve voice · ann (seed 8000 of a cast the record did not keep)", {"characters": ["ann"]}))
+        for bad in ({"clip": lost}, {"seed": 8001, "clip": lost}, {"seed": 8000, "round": at, "clip": lost},
+                    {"seed": 8000, "clip": lost.replace("/demo/", "/other/")},
+                    {"seed": 8000, "clip": lost.replace("ann_", "bob_")}, {"seed": 8000, "clip": "--no-approve"},
+                    {"seed": 8000, "clip": lost.lstrip("/")}, {"seed": 8000, "clip": "/../.." + lost}):
+            with self.assertRaises(ValueError, msg=bad):
+                jobs.build("pick-voice", {"slug": "demo", "character": "ann", **bad})
+
+        # In its own serial it waits as a voice pick does: for a cast, a pick and a character pass, and a render
+        # and a take check wait for it. It doesn't wait for a render or a screenplay, and a screenplay doesn't
+        # wait for it.
+        for other in (job("cast"), job("pick-voice"), job("character-pass", chapters=[1])):
+            self.assertTrue(conflicts(copy, other), other["kind"])
+        for reader in ("render", "check-takes"):
+            self.assertTrue(conflicts(job(reader, chapters=[7]), copy), reader)
+            self.assertFalse(conflicts(copy, job(reader, chapters=[7])), reader)
+        self.assertFalse(conflicts(copy, job("screenplay", chapters=[7])))
+        self.assertFalse(conflicts(job("screenplay", chapters=[7]), copy))
+
+        def files(kind, *ids, slug="other", **meta):
+            return {**job(kind, slug=slug), "meta": {"characters": list(ids), **meta}}
+
+        # In the serial it copies from, it and a job that files the copied voice wait for each other: a recast
+        # of the voice, a pick of it and a copy into it. That job writes the voice's record and its clip.
+        into = files("copy-voice", "narrator", **{"from": "third", "voice": "keeper"})
+        for writer in (files("cast", "narrator"), files("cast", "ann", "narrator"), files("pick-voice", "narrator"), into):
+            self.assertTrue(conflicts(copy, writer) and conflicts(writer, copy), writer)
+        # Nothing else there holds it: a cast for everyone, which names no voice, a cast that only writes briefs, a
+        # job on another voice, a job that files no voice, or the same job on a third serial. The copy itself
+        # refuses a voice that a cast for everyone would file (tests.test_casting).
+        for other in (files("cast"), files("cast", "narrator", dry_run=True), files("pick-voice", "keeper"),
+                      files("bios", "narrator"), job("render", slug="other", chapters=[1]),
+                      job("voice-effect", slug="other"), files("cast", "narrator", slug="third")):
+            self.assertFalse(conflicts(copy, other) or conflicts(other, copy), other)
+
+        # The wait says that the two share a voice, since they don't share a serial. In its own serial the copy
+        # waits for a render to fetch its bundle, which takes the voices as they are.
+        recast = {**files("cast", "narrator"), "title": "Recast · narrator", "args": ["cast", "other"]}
+        mine = {**copy, "id": "c", "seq": 2, "status": "queued"}
+        self.assertEqual(self.m._blocker_for(mine, "local", [recast]),
+                         "waiting for Recast · narrator, which works on the voice that is copied")
+        self.m.jobs = {"k": {**recast, "id": "k", "seq": 1, "status": "queued"}, "c": mine}
+        self.assertEqual(self.m._blocker_for(mine, "local", []),
+                         "waiting for Recast · narrator, queued ahead of it, which works on the voice that is copied")
+        self.m.jobs["k"]["seq"] = 3
+        self.assertIsNone(self.m._blocker_for(mine, "local", []))
+        self.m.workers.append(worker("dev", ["llm"], "linux"))
+        self.m.nomad_state["up"] = True
+        self.assertEqual(self.m._blocker_for(self.m.jobs["k"], "llm", []),
+                         "waiting for Copy voice · narrator from narrator of other, queued ahead of it, which works "
+                         "on the voice that is copied")
+        unfetched = {"kind": "render", "slug": "demo", "meta": {"chapters": [12]}, "args": ["render", "demo", "12"],
+                     "title": "Render · ch 12",
+                     "nomad": {"target": "mac", "stage": 0, "stages": [{"class": "breeze", "args": []}], "contact": None}}
+        self.assertEqual(self.m._blocker_for(mine, "local", [unfetched]),
+                         "waiting for Render · ch 12 to fetch its bundle")
 
     def test_an_options_job_does_not_wait_for_a_chapter_job_to_fetch_its_bundle(self):
         # A screenplay that was just dispatched has no bundle yet. A cast waits for it, because the bundle takes
@@ -3941,18 +4053,22 @@ class KindsTest(unittest.TestCase):
                                       "say-options", "look-pass", "draw"})
         self.assertEqual(jobs.BIBLE_WRITERS, {"character-pass", "cast", "bios"})
         self.assertEqual(jobs.STARTS_COMFY, {"draw"})
-        self.assertEqual(jobs.SERIAL_WRITERS, {"voice-effect"})
+        self.assertEqual(jobs.SERIAL_WRITERS, {"voice-effect", "copy-voice", "short-title"})
         self.assertEqual(jobs.RENDER_NEUTRAL, {"render", "say-options"})
         self.assertEqual(jobs.BACKLOG_BESIDE, frozenset({"render", "check-takes"}))
         self.assertEqual(nomad.LLM_KINDS, {"character-pass", "screenplay", "bios", "look-pass"})
         self.assertEqual(nomad.LOOK_KINDS, {"look-pass", "draw", "pick-image", "style"})
-        self.assertEqual(nomad.SERIAL_WIDE, {"character-pass", "cast", "bios", "reset-bible", "pick-voice", "fetch",
-                                             "say-as", "voice-effect", "say-options"})
-        self.assertEqual(nomad.CONFIG_WRITERS, {"cast", "bios", "pick-voice", "say-as", "voice-effect", "say-options"})
+        self.assertEqual(nomad.SERIAL_WIDE, {"character-pass", "cast", "bios", "reset-bible", "pick-voice", "copy-voice",
+                                             "fetch", "say-as", "voice-effect", "short-title", "say-options"})
+        self.assertEqual(nomad.CONFIG_WRITERS, {"cast", "bios", "pick-voice", "copy-voice", "say-as", "voice-effect",
+                                                "short-title", "say-options"})
         self.assertEqual(nomad.CHAPTER_KINDS, {"render", "screenplay", "check-takes"})
-        self.assertEqual(nomad.NO_CHAPTER_INPUT, {"say-options", "look-pass", "draw", "pick-image", "style"})
-        self.assertEqual(nomad.NO_SCRIPT_INPUT, {"cast", "bios", "pick-voice", "voice-effect"})
+        self.assertEqual(nomad.NO_CHAPTER_INPUT, {"say-options", "look-pass", "draw", "pick-image", "style",
+                                                  "short-title"})
+        self.assertEqual(nomad.NO_SCRIPT_INPUT, {"cast", "bios", "pick-voice", "copy-voice", "voice-effect",
+                                                 "short-title"})
         self.assertEqual(nomad.VOICE_READERS, {"render", "check-takes"})
+        self.assertEqual(nomad.VOICE_WRITERS, {"cast", "pick-voice", "copy-voice"})
         self.assertEqual(nomad.SYNC_KIND, kinds.SYNC)
         for no_flag in ("no_such_flag", "marker", "stages", "__doc__"):
             with self.assertRaises(AttributeError):
@@ -3971,8 +4087,9 @@ class KindsTest(unittest.TestCase):
 
         # A kind without stages runs on the app's machine, and a kind that no entry names has none either.
         on_the_app = {name for name, kind in kinds.KINDS.items() if kind.stages is None}
-        self.assertEqual(on_the_app, {"pick-image", "style", "pick-voice", "say-as", "voice-effect", "fetch",
-                                      "add-royalroad", "add-epub", "reset-bible", "prune-media"})
+        self.assertEqual(on_the_app, {"pick-image", "style", "pick-voice", "copy-voice", "say-as", "voice-effect",
+                                      "short-title", "fetch", "add-royalroad", "add-epub", "reset-bible",
+                                      "prune-media"})
         for name in sorted(on_the_app) + ["no-such-kind"]:
             self.assertIsNone(nomad.job_stages({"kind": name, "args": [name]}), name)
         with self.assertRaises(KeyError):
@@ -4212,6 +4329,151 @@ class VoiceEffectTest(unittest.TestCase):
         render = {**job("render", chapters=[3]), "heavy": True, "title": "Render · ch 3"}
         self.assertIn("Render · ch 3", m._blocker(effect, [render], [], False, 0.0))
         self.assertIsNone(m._blocker(effect, [{**render, "slug": "other"}], [], False, 0.0))
+
+
+class ShortTitleTest(unittest.TestCase):
+    TITLE = "Demo, a Title That Runs On and On"
+
+    def setUp(self):
+        from unittest import mock
+        from serial_audio import library as lib
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.lib = lib
+        patch = mock.patch.object(lib, "LIBRARY", Path(self.tmp.name) / "library")
+        patch.start()
+        self.addCleanup(patch.stop)
+        lib.save_serial("demo", {"title": self.TITLE, "author": "A. Writer"})
+        lib.save_serial("other", {"title": "Another Serial", "short_title": "Another"})
+
+    def test_set_and_remove_a_short_title(self):
+        from unittest import mock
+        lib = self.lib
+
+        # A serial goes by its short title, without one by its title, and without either by its slug. The short
+        # title is kept with each run of whitespace as one space, and the title stays.
+        self.assertEqual(lib.display_title(lib.load_serial("demo"), "demo"), self.TITLE)
+        self.assertEqual(lib.set_short_title("demo", "  Demo \n again "), "Demo again")
+        serial = lib.load_serial("demo")
+        self.assertEqual((serial["short_title"], serial["title"], serial["author"]),
+                         ("Demo again", self.TITLE, "A. Writer"))
+        self.assertEqual(lib.display_title(serial, "demo"), "Demo again")
+        self.assertEqual(lib.display_title({}, "demo"), "demo")
+
+        # Setting the one it has leaves serial.yaml as it was, and so does removing one it doesn't have.
+        with mock.patch.object(lib, "save_yaml") as save:
+            self.assertEqual(lib.set_short_title("demo", "Demo again"), "Demo again")
+            save.assert_not_called()
+        self.assertIsNone(lib.set_short_title("demo", None))
+        self.assertNotIn("short_title", lib.load_serial("demo"))
+        with mock.patch.object(lib, "save_yaml") as save:
+            self.assertIsNone(lib.set_short_title("demo", None))
+            save.assert_not_called()
+
+        # A short title without a letter or a digit, one with a control character, one that is too long and the
+        # name another serial goes by, in any case, are refused. So is one that gives the folder name of another
+        # serial's short title, or of its title, which a device can still have. The name a serial goes by itself
+        # is not another's.
+        for bad in ("", "  ", "?!", "___", "De" + chr(7) + "mo", "Demo " + chr(0x202E) + "niaga",
+                    "x" * (lib.SHORT_TITLE_MAX + 1), "Another", "ANOTHER", "Another.", "another serial",
+                    "Another: Serial"):
+            with self.assertRaises(ValueError, msg=bad):
+                lib.set_short_title("demo", bad)
+        self.assertNotIn("short_title", lib.load_serial("demo"))
+        self.assertEqual(lib.set_short_title("other", "another"), "another")
+        with self.assertRaises(FileNotFoundError):
+            lib.set_short_title("nobody", "Demo")
+
+        # The record is replaced whole, so a job that reads it during the write gets the old one or the new one.
+        seen = []
+        real = os.replace
+
+        def replace(src, dst):
+            seen.append(lib.load_serial("demo").get("short_title"))
+            real(src, dst)
+
+        lib.set_short_title("demo", "Demo")
+        with mock.patch.object(os, "replace", replace):
+            lib.set_short_title("demo", "Demo two")
+        self.assertEqual((seen, lib.load_serial("demo")["short_title"]), (["Demo"], "Demo two"))
+        self.assertEqual([p.name for p in lib.serial_dir("demo").iterdir()], ["serial.yaml"])
+
+        # A serial whose record can't be read doesn't stop the check, and the state names it by its slug.
+        from serial_audio.web import views
+        (lib.LIBRARY / "broken").mkdir()
+        (lib.LIBRARY / "broken" / "serial.yaml").write_bytes(b"title: " + bytes([255, 10]))
+        self.assertEqual(lib.set_short_title("demo", "Demo three"), "Demo three")
+        views._cache.clear()
+        self.addCleanup(views._cache.clear)
+        self.assertEqual(views.serial_names(), {"broken": "broken", "demo": "Demo three", "other": "another"})
+
+    def test_the_command_sets_and_clears_it(self):
+        import contextlib
+        from serial_audio import cli
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["short-title", "demo", "--", "-Demo-"]), 0)
+            self.assertEqual(self.lib.load_serial("demo")["short_title"], "-Demo-")
+            self.assertEqual(cli.main(["short-title", "demo", "--clear"]), 0)
+            self.assertNotIn("short_title", self.lib.load_serial("demo"))
+
+            # Neither a short title nor --clear, both, a short title that is refused and a serial that is not there
+            # end with 2 and change nothing.
+            for args in (["demo"], ["demo", "Demo", "--clear"], ["demo", "Another"], ["nobody", "Demo"]):
+                self.assertEqual(cli.main(["short-title", *args]), 2, args)
+        self.assertNotIn("short_title", self.lib.load_serial("demo"))
+        self.assertIn("demo: goes by '-Demo-'", out.getvalue())
+        self.assertIn("demo: goes by its title", out.getvalue())
+        self.assertIn("the serial other goes by 'Another' already", err.getvalue())
+
+    def test_the_job_builds_cli_args_and_waits_only_for_a_job_that_writes_serial_yaml_or_sets_a_name(self):
+        from serial_audio.web import nomad
+        from serial_audio.web.jobs import JobManager, build
+
+        # The job passes the short title after "--", so one that starts with a dash is not read as a flag, or it
+        # passes --clear. Either is a quick job.
+        made = build("short-title", {"slug": "demo", "short_title": "  -Demo   again "})
+        self.assertEqual(made["args"], ["short-title", "demo", "--", "-Demo again"])
+        self.assertEqual((made["heavy"], made["title"], made["slug"]), (False, "Short title · -Demo again", "demo"))
+        clear = build("short-title", {"slug": "demo", "clear": True})
+        self.assertEqual((clear["args"], clear["heavy"]), (["short-title", "demo", "--clear"], False))
+
+        # A request without a short title, one that is not text and one the library refuses are refused when they
+        # are queued.
+        for bad in ({}, {"short_title": 7}, {"short_title": "?"}, {"short_title": "Another"}):
+            with self.assertRaises(ValueError, msg=bad):
+                build("short-title", {"slug": "demo", **bad})
+
+        # On the cluster it and a job that can write serial.yaml wait for each other.
+        name = job("short-title")
+        for kind in ("character-pass", "cast", "pick-voice", "copy-voice", "voice-effect", "fetch", "reset-bible",
+                     "add-royalroad", "add-epub", "short-title"):
+            self.assertTrue(conflicts(name, job(kind)), kind)
+            self.assertTrue(conflicts(job(kind), name), kind)
+
+        # It and a job that doesn't write the file don't: a chapter job, which has its copy in its bundle and reads
+        # no short title, the import of a saved page, a look job, casting bios, a say-as, the options of a term,
+        # and a job of another serial.
+        page = job("fetch", chapters=[3], args=["fetch", "demo", "3", "--html", "page.html"])
+        for other in (job("render", chapters=[3]), job("screenplay", chapters=[3]), job("check-takes", chapters=[3]),
+                      page, job("look-pass", chapters=[3]), job("draw"), job("pick-image"), job("bios"), job("say-as"),
+                      job("say-options"), job("sync-media"), job("cast", slug="other")):
+            self.assertFalse(conflicts(name, other) or conflicts(other, name), other["kind"])
+
+        # Two short titles wait for each other whatever their serials, because each is checked against the names
+        # of the other serials before it is saved.
+        elsewhere = job("short-title", slug="other")
+        self.assertTrue(conflicts(name, elsewhere) and conflicts(elsewhere, name))
+        self.assertEqual(nomad._shared(name, elsewhere), "which sets a name that two serials can't share")
+        self.assertIsNone(nomad._shared(name, job("short-title")))
+
+        # On one machine it waits for a running job on its serial and not for another serial's.
+        quick = {**name, "heavy": False}
+        m = JobManager(state_dir=Path(self.tmp.name) / "state", autostart=False)
+        self.addCleanup(m._lock_file.close)
+        render = {**job("render", chapters=[3]), "heavy": True, "title": "Render · ch 3"}
+        self.assertIn("Render · ch 3", m._blocker(quick, [render], [], False, 0.0))
+        self.assertIsNone(m._blocker(quick, [{**render, "slug": "other"}], [], False, 0.0))
 
 
 class RenderSeedTest(unittest.TestCase):
@@ -4803,6 +5065,40 @@ class PagePayloadTest(unittest.TestCase):
                 self.assertNotIn("content-encoding", head)
                 self.assertEqual((head["cache-control"], head["accept-ranges"]), ("no-cache", "bytes"))
                 self.assertEqual(self.get("/media/mirror/take.wav", If_None_Match=head["etag"])[0], 304)
+
+    def test_a_download_has_the_name_the_serial_goes_by(self):
+        from unittest import mock
+
+        from serial_audio import library as lib
+        from serial_audio.web import views
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(lib, "LIBRARY", Path(tmp) / "library"):
+            views._cache.clear()
+            self.addCleanup(views._cache.clear)
+            lib.save_serial("demo", {"title": "Demo, a Title That Runs On"})
+            audio = lib.serial_dir("demo") / "audio" / "ch0007.opus"
+            audio.parent.mkdir(parents=True)
+            audio.write_bytes(b"opus")
+            lib.save_chapter_meta("demo", 7, {"number": 7, "title": "The Door", "render": {"audio": "audio/ch0007.opus"}})
+
+            # A chapter is saved under the serial's title, its number and its own title, and the state names the
+            # serial by its title.
+            status, head, body = self.get("/download/demo/7")
+            self.assertEqual((status, body), (200, b"opus"))
+            self.assertIn('filename="Demo, a Title That Runs On - 007 - The Door.opus"', head["content-disposition"])
+            self.assertEqual(self.get("/download/demo/7", If_None_Match=head["etag"])[0], 304)
+            self.assertEqual(json.loads(self.get("/api/state?slim=1")[2])["serial_names"],
+                             {"demo": "Demo, a Title That Runs On"})
+
+            # With a short title it is saved under that. A browser that kept the answer with the old name gets
+            # the new one, because the name is in a header, which an answer of 304 would leave as the browser has it.
+            lib.set_short_title("demo", "Demo")
+            status, short, body = self.get("/download/demo/7", If_None_Match=head["etag"])
+            self.assertEqual((status, body), (200, b"opus"))
+            self.assertIn('filename="Demo - 007 - The Door.opus"', short["content-disposition"])
+            self.assertNotEqual(short["etag"], head["etag"])
+            self.assertEqual(self.get("/download/demo/7", If_None_Match=short["etag"])[0], 304)
+            self.assertEqual(json.loads(self.get("/api/state")[2])["serial_names"], {"demo": "Demo"})
 
 
 if __name__ == "__main__":

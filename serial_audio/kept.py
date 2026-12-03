@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -33,6 +34,8 @@ PROCESS_TERMINATE = 0x0001
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 STILL_ACTIVE = 259
+# a step that hears takes on a thread can record or forget from two threads
+_CHANGES = threading.Lock()
 
 
 class _IoCounters(ctypes.Structure):
@@ -144,15 +147,16 @@ def record(name: str, pid: int, port: int, **facts) -> bool:
     if path is None:
         return False
     try:
-        data = load(path)
-        data["kept"][name] = {"pid": pid, "born": born(pid), "port": port, **facts}
-        json.dumps(data)
-        if type(pid) is not int or type(port) is not int:
-            return False
-        if WINDOWS and not (isinstance(data.get("job"), str) and join_job(data["job"], pid)):
-            return False
-        _save(path, data)
-        return True
+        with _CHANGES:
+            data = load(path)
+            data["kept"][name] = {"pid": pid, "born": born(pid), "port": port, **facts}
+            json.dumps(data)
+            if type(pid) is not int or type(port) is not int:
+                return False
+            if WINDOWS and not (isinstance(data.get("job"), str) and join_job(data["job"], pid)):
+                return False
+            _save(path, data)
+            return True
     except (OSError, TypeError, ValueError):
         return False
 
@@ -163,9 +167,10 @@ def forget(name: str) -> None:
     if path is None:
         return
     try:
-        data = load(path)
-        if data["kept"].pop(name, None) is not None:
-            _save(path, data)
+        with _CHANGES:
+            data = load(path)
+            if data["kept"].pop(name, None) is not None:
+                _save(path, data)
     except OSError:
         pass
 

@@ -57,11 +57,14 @@ SERIAL_WIDE = set(kinds.having("serial_wide"))
 CONFIG_WRITERS = set(kinds.having("config_writer"))
 CHAPTER_KINDS = set(kinds.having("chapter"))
 # pairs of serial-wide jobs that share no file: a fetch writes chapter files, the index and serial.yaml, and bios
-# writes bible/characters.yaml
-NO_SHARED_FILE = {frozenset({"bios", "fetch"})}
+# writes bible/characters.yaml. A short title is in serial.yaml, which bios, a say-as and the options of a term
+# don't write
+NO_SHARED_FILE = {frozenset({"bios", "fetch"}), frozenset({"short-title", "bios"}),
+                  frozenset({"short-title", "say-as"}), frozenset({"short-title", "say-options"})}
 NO_CHAPTER_INPUT = set(kinds.having("no_chapter_input"))
 NO_SCRIPT_INPUT = set(kinds.having("no_script_input"))
 VOICE_READERS = set(kinds.having("voice_reader"))
+VOICE_WRITERS = set(kinds.having("voice_writer"))
 # seconds per Breeze take by GPU type, until a node's own render records give its rate
 RATE_DEFAULT = {"nvidia": 3.0, "metal": 18.0, "none": 25.0}
 RATE_MIN_TAKES = 20
@@ -399,6 +402,48 @@ def _over_styles(job: dict, other: dict) -> bool:
         j["kind"] == "style" and not (j.get("meta") or {}).get("own") for j in (job, other))
 
 
+def _copy_conflict(job: dict, other: dict) -> bool:
+    """Whether two jobs wait for each other over a voice that one of them copies out of the other's serial.
+
+    job, other: as conflicts takes them, of one serial or of two.
+    Returns True when one is a voice copy and the other is a VOICE_WRITERS job on the serial the copy reads,
+    which names the copied voice among its characters and is not a cast that only writes briefs.
+    """
+    for copy, writer in ((job, other), (other, job)):
+        meta, theirs = copy.get("meta"), writer.get("meta")
+        if copy["kind"] != "copy-voice" or writer["kind"] not in VOICE_WRITERS:
+            continue
+        if not isinstance(meta, dict) or not isinstance(theirs, dict) or theirs.get("dry_run"):
+            continue
+        named = theirs.get("characters")
+        if (meta.get("from") and meta["from"] == writer.get("slug") and isinstance(named, list)
+                and meta.get("voice") in named):
+            return True
+    return False
+
+
+def _name_conflict(job: dict, other: dict) -> bool:
+    """Whether two jobs wait for each other over the names the serials go by, whatever their serials.
+
+    job, other: as conflicts takes them, of one serial or of two.
+    Returns True for two short-title jobs, because each checks its name against the other serials' names before
+    it saves.
+    """
+    return job["kind"] == other["kind"] == "short-title"
+
+
+def _shared(job: dict, other: dict) -> str | None:
+    """What two jobs that wait for each other share when it is not the files of one serial, as a wait reason
+    names it, or None."""
+    if job.get("slug") != other.get("slug") and _copy_conflict(job, other):
+        return "which works on the voice that is copied"
+    if job.get("slug") != other.get("slug") and _name_conflict(job, other):
+        return "which sets a name that two serials can't share"
+    if _over_styles(job, other):
+        return "which works with the library's styles"
+    return None
+
+
 def drew_nothing(job: dict, log: str) -> bool:
     """Whether the stage of a draw that just ended found nothing to draw, so its later stages have no work.
 
@@ -421,10 +466,11 @@ def conflicts(job: dict, other: dict) -> bool:
     each other only on a chapter that both work on, and one of them that names no chapter counts as working on
     every chapter. A screenplay never waits for a NO_SCRIPT_INPUT job. A VOICE_READERS job doesn't wait for a cast
     whose meta names a from_chapter after every chapter of the job. A pair with a LOOK_KINDS job waits as
-    _look_conflict says. Also True, whatever the serials, for a pair that _style_conflict names. Raises KeyError
-    on a record without kind.
+    _look_conflict says. Also True, whatever the serials, for a pair that _style_conflict, _copy_conflict or
+    _name_conflict names.
+    Raises KeyError on a record without kind.
     """
-    if _style_conflict(job, other):
+    if _style_conflict(job, other) or _copy_conflict(job, other) or _name_conflict(job, other):
         return True
     slug, chapters = _touches(job)
     slug_other, chapters_other = _touches(other)
@@ -1266,12 +1312,14 @@ class NomadJobManager(JobManager):
                         and (job.get("backlog") or not j.get("backlog") or between_stages(j))
                         and not deps.leans_on(j, job, self.jobs)), None)
         if earlier:
+            shared = _shared(job, earlier)
             return f"waiting for {earlier['title']}, queued ahead of it" + (
-                ", which works with the library's styles" if _over_styles(job, earlier) else " on the same serial")
+                f", {shared}" if shared else " on the same serial")
         for other in running:
             if conflicts(job, other):
-                if _over_styles(job, other):
-                    return f"waiting for {other['title']}, which works with the library's styles"
+                shared = _shared(job, other)
+                if shared:
+                    return f"waiting for {other['title']}, {shared}"
                 if job["kind"] in LOOK_KINDS and other["kind"] in LOOK_KINDS:
                     return f"waiting for {other['title']}, which writes the same looks or images"
                 wide = ((_touches(other)[1] is None or _touches(job)[1] is None)

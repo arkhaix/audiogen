@@ -183,6 +183,35 @@ class PublishTest(MirrorCase):
         self.assertEqual(mirror.publish(self.dest)["copied"], 0)
         self.assertEqual(self.files(), ["001 - Arrival.opus", "002 - The Second Door.opus"])
 
+    def test_a_short_title_renames_the_folder_and_the_download(self):
+        mirror.publish(self.dest)
+        self.assertEqual(views.chapter_download(SLUG, 2)[1], f"{FOLDER} - 002 - The Door.opus")
+        self.assertEqual(views.serial_names(), {SLUG: TITLE})
+
+        # The serial goes by its short title on the page, in a download's name and as its folder, which keeps its
+        # copies. The page still has the title, and the folder the title had on a device that saved it earlier.
+        lib.set_short_title(SLUG, "Test: Short")
+        views._cache.clear()
+        self.assertEqual(mirror.publish(self.dest), {"copied": 0, "errors": []})
+        self.assertFalse((self.dest / FOLDER).exists())
+        self.assertEqual(sorted(p.name for p in (self.dest / "Test Short").glob("*.opus")),
+                         ["001 - Arrival.opus", "002 - The Door.opus"])
+        detail = views.serial_detail(SLUG, 0.5)
+        self.assertEqual((detail["title"], detail["serial"]["title"]), ("Test: Short", TITLE))
+        self.assertEqual((detail["folder"], detail["folder_of_title"]), ("Test Short", FOLDER))
+        self.assertEqual(views.chapter_download(SLUG, 2)[1], "Test Short - 002 - The Door.opus")
+        self.assertEqual(views.chapter_detail(SLUG, 2)["title"], "Test: Short")
+        self.assertEqual([s["title"] for s in views.serials()], ["Test: Short"])
+        self.assertEqual(views.serial_names(), {SLUG: "Test: Short"})
+
+        # Without it the serial goes by its title again, and the folder follows.
+        lib.set_short_title(SLUG, None)
+        views._cache.clear()
+        self.assertEqual(mirror.publish(self.dest), {"copied": 0, "errors": []})
+        self.assertEqual(self.files(), ["001 - Arrival.opus", "002 - The Door.opus"])
+        self.assertFalse((self.dest / "Test Short").exists())
+        self.assertEqual(views.serial_detail(SLUG, 0.5)["folder"], FOLDER)
+
     def test_a_folder_the_app_did_not_make_is_left_alone(self):
         # A real audiobook with the serial's title already sits in the share.
         (self.dest / FOLDER).mkdir()

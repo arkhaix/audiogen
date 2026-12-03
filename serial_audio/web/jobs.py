@@ -25,6 +25,7 @@ import uuid
 from pathlib import Path
 
 from .. import library as lib
+from ..casting import is_candidate
 from ..comfy import ComfyError
 from ..render import plan_engine
 from . import deps, kinds, procs
@@ -82,6 +83,8 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
+# the time a voice's earlier round was replaced, as library.now_iso() writes it
+ROUND_RE = re.compile(r"\d{4}-\d\d-\d\dT[0-9:.+Z-]+")
 SPEC_RE = re.compile(r"^(all|new|\d+(-\d+)?(,\d+(-\d+)?)*)$")
 BACKENDS = {"auto", "subscription", "api"}
 MODELS = {"opus", "sonnet", "haiku"}
@@ -482,13 +485,49 @@ def _build_pick_voice(kind: str, p: dict, comfy_url: str, coming: dict | None) -
         raise ValueError(f"bad character id {cid!r}")
     seed = _int(p, "seed", 0, 2**31)
     args = ["pick-voice", slug, cid] + (["--seed", str(seed)] if seed is not None else [])
+    earlier = _text(p, "round", 40)
+    if earlier and (seed is None or not ROUND_RE.fullmatch(earlier)):
+        raise ValueError("round names an earlier round by the time it was replaced, and goes with a seed")
+    if earlier:
+        args += ["--round", earlier]
+    lost = _text(p, "clip", 400)
+    if lost and (seed is None or earlier or not is_candidate(slug, cid, seed, lost)):
+        raise ValueError("clip names a Breeze candidate of this voice that its record doesn't list, by its path on "
+                         "the node that designed it, and goes with the candidate's seed and without a round")
+    if lost:
+        args.append(f"--clip={lost}")
     approve = p.get("approve", True)
     if not approve:
         args.append("--no-approve")
     what = f"seed {seed}" if seed is not None else "current"
+    if lost:
+        what += " of a cast the record did not keep"
     title = f"{'Approve' if approve else 'Pick'} voice · {cid} ({what})"
     return {"args": args, "heavy": False, "gpu": False, "comfy": False, "title": title, "slug": slug,
             "meta": {"characters": [cid]}}
+
+
+def _build_copy_voice(kind: str, p: dict, comfy_url: str, coming: dict | None) -> dict:
+    slug = _slug(p)
+    cid = str(p.get("character") or "")
+    source = str(p.get("from") or "").strip()
+    voice = str(p.get("voice") or cid)
+    for name in (cid, voice):
+        if not SLUG_RE.fullmatch(name):
+            raise ValueError(f"bad voice id {name!r}")
+    if not SLUG_RE.match(source) or not (lib.serial_dir(source) / "serial.yaml").exists():
+        raise ValueError(f"no serial {source!r} in the library to copy a voice from")
+    if (source, voice) == (slug, cid):
+        raise ValueError("a voice can't be copied to itself")
+    seed = _int(p, "seed", 0, 2**31)
+    args = ["copy-voice", slug, cid, "--from", source, "--voice", voice]
+    args += ["--seed", str(seed)] if seed is not None else []
+    note = _text(p, "note", 500)
+    if note:
+        args.append(f"--note={note}")
+    return {"args": args, "heavy": False, "gpu": False, "comfy": False, "slug": slug,
+            "title": f"Copy voice · {cid} from {voice} of {source}",
+            "meta": {"characters": [cid], "from": source, "voice": voice}}
 
 
 def _build_say_as(kind: str, p: dict, comfy_url: str, coming: dict | None) -> dict:
@@ -552,6 +591,16 @@ def _build_voice_effect(kind: str, p: dict, comfy_url: str, coming: dict | None)
     title = f"No effect on {voice}" if clear else f"{effect.capitalize()} effect on {voice}"
     return {"args": args, "heavy": False, "gpu": False, "comfy": False, "title": title, "slug": slug,
             "meta": {"voice": voice}}
+
+
+def _build_short_title(kind: str, p: dict, comfy_url: str, coming: dict | None) -> dict:
+    slug = _slug(p)
+    if p.get("clear"):
+        return {"args": ["short-title", slug, "--clear"], "heavy": False, "gpu": False, "comfy": False,
+                "title": "No short title", "slug": slug, "meta": {}}
+    name = lib.check_short_title(slug, _text(p, "short_title", 200) or "")
+    return {"args": ["short-title", slug, "--", name], "heavy": False, "gpu": False, "comfy": False,
+            "title": f"Short title · {name}", "slug": slug, "meta": {}}
 
 
 def _build_fetch(kind: str, p: dict, comfy_url: str, coming: dict | None) -> dict:
@@ -623,9 +672,11 @@ def _build_prune_media(kind: str, p: dict, comfy_url: str, coming: dict | None) 
 BUILDERS = {"character-pass": _build_chapter_pass, "screenplay": _build_chapter_pass, "render": _build_render,
             "check-takes": _build_check_takes, "cast": _build_cast, "bios": _build_bios,
             "look-pass": _build_look_pass, "draw": _build_draw, "pick-image": _build_pick_image,
-            "style": _build_style, "pick-voice": _build_pick_voice, "say-as": _build_say_as, "say-options": _build_say_options,
-            "voice-effect": _build_voice_effect, "fetch": _build_fetch, "add-royalroad": _build_add_royalroad,
-            "add-epub": _build_add_epub, "reset-bible": _build_reset_bible, "prune-media": _build_prune_media}
+            "style": _build_style, "pick-voice": _build_pick_voice, "copy-voice": _build_copy_voice,
+            "say-as": _build_say_as, "say-options": _build_say_options,
+            "voice-effect": _build_voice_effect, "short-title": _build_short_title, "fetch": _build_fetch,
+            "add-royalroad": _build_add_royalroad, "add-epub": _build_add_epub, "reset-bible": _build_reset_bible,
+            "prune-media": _build_prune_media}
 
 
 def build(kind: str, p: dict, comfy_url: str = COMFY_URL, coming: dict | None = None) -> dict:

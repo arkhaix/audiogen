@@ -405,6 +405,15 @@ def cmd_bios(args) -> int:
     return 0
 
 
+def _match(candidate: dict) -> str:
+    """How well the casting check heard a candidate's sample line, as the voices list prints it.
+
+    candidate: a candidate of a voice record.
+    Returns " match 0.97", or "" for a candidate that no check scored.
+    """
+    return f" match {candidate['score']:.2f}" if candidate.get("score") is not None else ""
+
+
 def cmd_voices(args) -> int:
     folder = lib.serial_dir(args.slug) / "voices"
     for path in sorted(folder.glob("*.yaml")):
@@ -412,13 +421,13 @@ def cmd_voices(args) -> int:
             continue  # _briefs.yaml is the casting-pass cache, not a voice
         v = lib.load_yaml(path)
         best = v["candidates"][v["chosen"]]
-        print(f"{v['id']}: {v['status']} seed {v['seed']} match {best['score']:.2f}  clip voices/{v['clip']}")
+        print(f"{v['id']}: {v['status']} seed {v['seed']}{_match(best)}  clip voices/{v['clip']}")
         if args.verbose:
             print(f"    instruct: {v['instruct']}")
             print(f"    sample:   {v['sample_text']}")
             for i, c in enumerate(v["candidates"]):
                 mark = "*" if i == v["chosen"] else " "
-                print(f"  {mark} seed {c['seed']} match {c['score']:.2f}: {c['transcript']}")
+                print(f"  {mark} seed {c['seed']}{_match(c)}{': ' + c['transcript'] if c.get('transcript') else ''}")
     return 0
 
 
@@ -546,7 +555,8 @@ def cmd_backlog(args) -> int:
 def cmd_pick_voice(args) -> int:
     from .casting import pick_voice
     try:
-        record = pick_voice(args.slug, args.character, seed=args.seed, approve=not args.no_approve)
+        record = pick_voice(args.slug, args.character, seed=args.seed, approve=not args.no_approve,
+                            replaced_at=args.round, clip=args.clip)
     except (FileNotFoundError, ValueError) as e:
         print(f"pick-voice: {e}", file=sys.stderr)
         return 1
@@ -554,6 +564,17 @@ def cmd_pick_voice(args) -> int:
     if record.get("engine") == "qwen" and not record.get("drama3_voice"):
         print("   filed without its Drama 3 voice file, which this machine does not hold, so only Breeze can render "
               "this voice")
+    return 0
+
+
+def cmd_copy_voice(args) -> int:
+    from .casting import copy_voice
+    try:
+        copy_voice(args.slug, args.character, args.source, args.voice or args.character, seed=args.seed,
+                   note=args.note)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"copy-voice: {e}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -632,6 +653,19 @@ def cmd_voice_effect(args) -> int:
         print(f"{args.voice}: no effect")
     else:
         print(f"{args.voice}: {spec['effect']} effect" + (f" at voice level {spec['voice']}" if "voice" in spec else ""))
+    return 0
+
+
+def cmd_short_title(args) -> int:
+    if bool(args.title) == args.clear:
+        print("short-title: give the short title, or pass --clear", file=sys.stderr)
+        return 2
+    try:
+        name = lib.set_short_title(args.slug, None if args.clear else args.title)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"short-title: {e}", file=sys.stderr)
+        return 2
+    print(f"{args.slug}: goes by {name!r}" if name else f"{args.slug}: goes by its title")
     return 0
 
 
@@ -905,8 +939,25 @@ def main(argv=None) -> int:
     p.add_argument("slug")
     p.add_argument("character")
     p.add_argument("--seed", type=int, help="candidate seed to use (default: keep the current choice)")
+    p.add_argument("--round", metavar="REPLACED_AT",
+                   help="with --seed: take the candidate from the earlier round that was replaced at this time, as "
+                        "the voice's record has it under history (default: the current round first)")
+    p.add_argument("--clip", metavar="PATH",
+                   help="with --seed: file a candidate that a Breeze cast of this voice designed and that the record "
+                        "doesn't list, by its path on the node that designed it. The clip is read from that path "
+                        "or from the app's media mirror")
     p.add_argument("--no-approve", action="store_true", help="leave the status as it is instead of marking approved")
     p.set_defaults(fn=cmd_pick_voice)
+
+    p = sub.add_parser("copy-voice", help="file a voice of another serial, or another voice of this one, as a voice "
+                                          "of this serial")
+    p.add_argument("slug", help="the serial that gets the voice")
+    p.add_argument("character", help="the id the voice gets there: narrator, or a character of the bible")
+    p.add_argument("--from", dest="source", required=True, metavar="SLUG", help="the serial that has the voice")
+    p.add_argument("--voice", metavar="ID", help="the voice's id in that serial (default: the same id)")
+    p.add_argument("--seed", type=int, help="copy only when the voice is filed from this seed there")
+    p.add_argument("--note", help="why the voice it replaces goes, kept with that voice")
+    p.set_defaults(fn=cmd_copy_voice)
 
     p = sub.add_parser("voices", help="list the cast voices")
     p.add_argument("slug")
@@ -954,6 +1005,13 @@ def main(argv=None) -> int:
                    help="whisper: how much of the dry voice stays under the effect, 0 to 1 (default 0.35)")
     p.add_argument("--clear", action="store_true", help="remove the voice's effect")
     p.set_defaults(fn=cmd_voice_effect)
+
+    p = sub.add_parser("short-title", help="set or remove the short title a serial goes by in the app and in the "
+                                           "names of its downloads")
+    p.add_argument("slug")
+    p.add_argument("title", nargs="?", help="the short title")
+    p.add_argument("--clear", action="store_true", help="remove it, so the serial goes by its title again")
+    p.set_defaults(fn=cmd_short_title)
 
     p = sub.add_parser("prune-media", help="remove the files of the web app's media mirror that no serial names: the "
                                            "copies a chapter's takes left behind when they moved to another node")

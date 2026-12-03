@@ -23,14 +23,16 @@ import binascii
 import functools
 import json
 import math
+import queue
 import re
 import statistics
+import threading
 import time
 from pathlib import Path
 
 from . import library as lib
 from . import phones
-from .asr import check_ready, choose, extra_blocks, model_name, model_problems, records, words
+from .asr import check_ready, choose, extra_blocks, model_name, model_problems, records, served, words
 from .parakeet_asr import ASR2_V, PHONE_V, SPEAKER_V, VAD_V
 from .breeze import LEVEL_OFFSETS, TAKES_FILE, VOCAL_EVENTS, direction_class, keeps_its_pauses, voice_text
 from .comfy import ComfyError
@@ -846,6 +848,73 @@ def hear(todo: list[tuple[str, dict]], engine: str, comfy_url: str, log, keep: d
     return found
 
 
+class Ahead:
+    """Hears takes with Parakeet, one at a time, while the caller makes the next ones.
+
+    Stops by itself when a take can't be heard or no process serves the hearing any more. The caller's own check
+    then hears the takes it left. With the chapter folder, a take whose audio has an entry in take_check.json is
+    heard with that entry as hear() takes one under keep.
+    """
+
+    def __init__(self, comfy_url: str, folder: Path | None = None):
+        self.comfy_url, self.folder = comfy_url, folder
+        self.found: dict = {}
+        self._todo: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="hear-ahead", daemon=True)
+        self._thread.start()
+
+    def add(self, k: str, take: dict) -> None:
+        """Hands over the take of line k, as its breeze_takes.json entry, once its file is written."""
+        self._todo.put((k, dict(take)))
+
+    def _run(self) -> None:
+        while True:
+            item = self._todo.get()
+            if item is None or self._stop.is_set():
+                return
+            try:
+                if not served():
+                    return
+                keep = saved_entries(self.folder, dict([item])) if self.folder is not None else None
+                self.found.update(hear([item], "parakeet", self.comfy_url, lambda line: None, keep=keep))
+            except Exception:
+                return
+
+    def finish(self) -> dict:
+        """Stops after the take that is being heard.
+
+        Returns {line: entry} for the takes heard, as hear() gives them. Never raises.
+        """
+        self._stop.set()
+        self._todo.put(None)
+        self._thread.join()
+        return self.found
+
+
+def hear_ahead(comfy_url: str, log, folder: Path | None = None) -> Ahead | None:
+    """A started Ahead for a caller that is about to make takes.
+
+    comfy_url: the ComfyUI address the recognizer functions take.
+    log: receives a line for each of the take check's models that is left out.
+    folder: the chapter folder, as Ahead takes it.
+    Returns None when this machine's recognizer is not Parakeet, when Parakeet can't run here, or when no process
+    serves its jobs. Never raises.
+    """
+    try:
+        if choose() != "parakeet":
+            return None
+        check_ready("parakeet", comfy_url)
+        if not served():
+            return None
+        extra_blocks()
+        for problem in model_problems().values():
+            log(f"   {problem}, so it is left out")
+        return Ahead(comfy_url, folder)
+    except Exception:
+        return None
+
+
 def spread(values: list[float]) -> list[float]:
     """[median, median absolute deviation] of values, rounded to three places."""
     middle = statistics.median(values)
@@ -1036,7 +1105,7 @@ def write_check(path: Path, data: dict) -> None:
 
 
 def check_entries(takes: dict, lines: list[dict], bible: dict, *, engine: str, comfy_url: str, log,
-                  folder: Path | None = None, saved: dict | None = None) -> dict:
+                  folder: Path | None = None, saved: dict | None = None, early: dict | None = None) -> dict:
     """The take_check.json entry for each take, from hearing it now.
 
     takes: {line: breeze_takes.json entry} of the takes to hear.
@@ -1045,11 +1114,16 @@ def check_entries(takes: dict, lines: list[dict], bible: dict, *, engine: str, c
     engine, comfy_url, log: as hear takes them.
     folder, saved: the chapter folder and all of the chapter's takes by line. With them, each take is judged against
         its voice's baseline over the chapter, from these takes and the entries take_check.json holds for the others.
+    early: {line: entry} that an Ahead gave. A take is not heard now when it has an entry there from this
+        recognizer for the audio it has now.
     Returns {line: entry}. With folder, a take whose saved entry lacks only blocks of EXTRA_V gets only those, and
     keeps its other blocks. Raises ComfyError when the recognizer cannot run here or fails.
     """
     keep = saved_entries(folder, takes) if folder is not None else None
-    found = hear([(k, takes[k]) for k in sorted(takes, key=int)], engine, comfy_url, log, keep=keep)
+    early = {k: e for k, e in (early or {}).items()
+             if for_take(e, takes.get(k)) and isinstance(e.get("asr"), dict) and e["asr"].get("engine") == engine}
+    late = hear([(k, takes[k]) for k in sorted(takes, key=int) if k not in early], engine, comfy_url, log, keep=keep)
+    found = {k: early[k] if k in early else late[k] for k in sorted({**early, **late}, key=int)}
     voices, voice_of = {}, {k: t.get("voice") for k, t in takes.items()}
     if folder is not None and saved is not None:
         voice_of = {k: v or (saved.get(k) or {}).get("voice") for k, v in voice_of.items()}

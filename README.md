@@ -42,9 +42,11 @@ python -m serial_audio.cli reset-bible <slug>            # throw the bible away 
 python -m serial_audio.cli cast <slug> [--characters a,b] [--candidates 3] [--dry-run] [--engine qwen|breeze] [--asr qwen3|parakeet]
 python -m serial_audio.cli bios <slug> [--characters a,b] [--redo]   # casting bios: who each voiced character is, without the plot
 python -m serial_audio.cli voices <slug> [-v]            # cast voices and their candidates
-python -m serial_audio.cli pick-voice <slug> <id> [--seed N]   # after listening: re-file / approve
+python -m serial_audio.cli pick-voice <slug> <id> [--seed N [--round <replaced_at> | --clip <path>]]   # after listening: re-file / approve. --clip files a Breeze candidate that the record doesn't list, by its path on the node that designed it
+python -m serial_audio.cli copy-voice <slug> <id> --from <serial> [--voice <id>] [--seed N] [--note "..."]   # file a voice another serial has as this serial's narrator or character
 python -m serial_audio.cli cast <slug> --characters <id> --recast [--seed N] [--instruct "..."] [--redo-brief] [--note "..."]
 python -m serial_audio.cli voice-effect <slug> <voice> whisper [--level 0.35] | --clear   # effect on one voice in later renders
+python -m serial_audio.cli short-title <slug> "<short title>" | --clear   # the name a serial with a long title goes by in the app and in its downloads
 python -m serial_audio.cli screenplay <slug> <chapters> [--marks]  # text -> script.json
 python -m serial_audio.cli marks <slug> <chapters>   # each script line's emphasis, focus, heteronyms, emotion, energy and pace, again
 python -m serial_audio.cli audit-scripts <slug> [chapters]   # the scripts that leave out or repeat a run of the chapter's words, read-only
@@ -82,7 +84,12 @@ remembering the listening position per chapter. The chapter list folds a volume 
 except the last volume and the one with the chapter last played on that device, and a volume's row opens or folds
 it. A Continue bar above the list plays that chapter from where it stopped, or the one after it when it ended, and
 the serial's card in the library has the same. On the Cast tab you can play every candidate, file or approve
-one, recast with a new description, or cast the characters who have no voice yet. An approved voice is one row that
+one, recast with a new description, or cast the characters who have no voice yet. Copy a voice, on a voice's card
+and above the list of characters without a voice, gives that id a voice that another serial has, or another voice of
+the same serial: its dialog lists the voices of the serial you pick, plays the one you pick and queues a `copy-voice`
+job. A serial that has no narrator voice, and that no named character narrates, has the button in a note at the top,
+so a new serial can get its narrator before its first cast. A candidate of an earlier round is filed from that
+round, also when a later round has a candidate of the same seed. An approved voice is one row that
 opens to its card. Each voice card shows the
 character's casting bio: age, race, station, temperament and habits of speech, without the plot. Write bios queues a
 `bios` job for the voices that don't have one, and Rewrite bio on a card writes that one again from the bible as it
@@ -98,13 +105,18 @@ failed, and its tooltip gives the time of the last backup. `deploy/README.md` ha
 
 On a browser that can write to a folder (one with `showDirectoryPicker`), the serial page has a Save to this device
 button. The first time, it asks for a folder, such as the root folder of Smart AudioBook Player. It writes every
-rendered chapter that the device doesn't have yet to `<serial title>/<NNN> - <chapter title>.opus` there. A chapter you
+rendered chapter that the device doesn't have yet to `<serial>/<NNN> - <chapter title>.opus` there, where `<serial>`
+is the serial's short title, or its title when it doesn't have one. A chapter you
 delete after listening is written again only after a new render. The browser remembers the folder and the saved
-chapters, so another browser, or the same one after its site data is cleared, starts over.
+chapters, so another browser, or the same one after its site data is cleared, starts over. After a serial gets or
+loses a short title, the button also moves the saved chapters into the folder of the new name, and it reads Rename
+the folder on this device when no chapter is new. A chapter that can't be read stops the move, and the next press
+takes it up again. The press saves the new chapters all the same.
 
-With `--publish-dir <folder>` the app copies every rendered chapter to `<serial title>/<NNN> - <chapter title>.opus`
+With `--publish-dir <folder>` the app copies every rendered chapter to `<serial>/<NNN> - <chapter title>.opus`
 in that folder within five minutes of its render, for an audiobook player that reads one folder per book. A chapter
-is copied again only after it is rendered again, so a copy you delete after listening stays deleted. The app doesn't
+is copied again only after it is rendered again, so a copy you delete after listening stays deleted. A serial's
+folder is renamed when the serial gets or loses a short title. The app doesn't
 write into a folder it did not make, and the `--publish-dir` folder must already hold something, which shows that its
 disk is mounted. `--publish-skip <slug>` keeps a serial out. The header says "audiobook folders failing" when a pass failed.
 
@@ -164,6 +176,12 @@ play button, and a Check takes button that runs it as a job.
 Every chapter with audio has a download button on the serial page and the chapter page. `GET /download/<slug>/<n>`
 sends the file as an attachment named `<serial> - <NNN> - <chapter title>.opus`, so an audiobook reader on a phone
 sorts the chapters in order.
+A serial with a long title can go by a short title. Short title on the serial page queues a `short-title` job, which
+sets `short_title` in `serial.yaml`. The app then shows the serial by that name on the library page, the serial's
+pages and the Jobs page, and uses it for `<serial>` in a download's name and for the folder of the saved chapters.
+The title stays as it is. The serial page shows it under the short title, and the Claude passes still read it. An
+empty short title in the dialog removes it. A short title is refused when it gives the folder name that another
+serial's short title or title gives, such as "Test Short" beside "Test: Short".
 On a Royal Road serial, Import saved pages has a box named process the chapters after import. With it ticked, the
 import queues the imports, then each imported chapter's character pass with a cast of new voices and a
 look pass after it, then the screenplays and the renders, with the Process dialog's defaults and the LLM settings last chosen in a dialog. Only a
@@ -254,7 +272,16 @@ checks it again.
    casting pass writes, a bio pass writes the character's casting bio into the bible under `bio`, from the whole
    record with its facts: who the character is, in 50 words at most, for the listener who judges the voice. It
    leaves out events and what a character conceals. `bios` writes the bios of voices cast before, or again with
-   `--redo` after later chapters changed the record.
+   `--redo` after later chapters changed the record. `copy-voice` files a voice that another serial has, in place
+   of a design: the narrator, or a character, gets that voice's record with its clip, byte for byte, and its status,
+   and the record names the serial it came from under `copied_from`. It is a copy, so a later recast in the other
+   serial doesn't reach it. The voice the id had becomes an earlier round, as in a recast, and a serial that gets
+   its narrator this way before its first cast keeps it, because the cast then designs none. A chapter's next
+   render makes the lines of that voice again, because a take's key has the hash of its voice's clip. The copy
+   refuses a voice that the other serial's next cast for everyone would file again, which is a voice whose
+   character the bible there lists without one, as after a reset of the bible. A first-person narrator that the
+   text doesn't name is the bible's character `narrator`, and it has the serial's narrator voice, so a cast for
+   everyone leaves it alone. Until 2026-12-01 every cast designed that narrator again.
 4. `screenplay` turns the chapter into ordered lines with speakers and sparse directions, verbatim
    apart from speech normalizations, and sets status `scripted`. The pass checks its answer and sends the problems
    back once. A line's text can't have a pair of asterisks around words, which is how `text.md` marks italics. The
@@ -298,8 +325,10 @@ checks it again.
    takes, so a rerun renders only new or changed lines and `--decode-only` joins the saved takes again. A render
    without `--seed` uses the seed of the chapter's last Breeze render, so it reuses those takes, and 1 for a chapter
    that has none.
-   Before the join, when the recognizer is Parakeet, `render` hears the new takes while breeze-server is still
-   up. It takes a flagged line again with new seeds, in up to two rounds, or five while its take is flagged for a name, and keeps a new take only when it ranks
+   When the recognizer is Parakeet, `render` hears each new take on the CPU while breeze-server makes the next
+   one, one take at a time (`breeze.HEAR_AHEAD`). Before the join, while breeze-server is still up, it hears the
+   takes that are left, up to eight at the same time and 60 s of audio together (`asr.PARAKEET_AT_ONCE`,
+   `parakeet_asr.AT_ONCE_SECONDS`), and judges them all. It takes a flagged line again with new seeds, in up to two rounds, or five while its take is flagged for a name, and keeps a new take only when it ranks
    above the old one. `breeze_takes.json` marks a replaced take with `retaken`, and `render.check` lists those lines.
    A saved take that an earlier check flagged goes through the same check and rounds, and it stays unless a new take
    ranks above it. `retake_rounds` on a take records the last round its line went through. A later render goes on

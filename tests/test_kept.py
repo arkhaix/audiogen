@@ -31,7 +31,7 @@ import json, os, socket, sys
 
 def records(job):
     for i, f in enumerate(job.get("files") or []):
-        yield {"index": i, "text": "heard " + os.path.basename(f), "by": os.getpid()}
+        yield {"index": i, "text": "heard " + os.path.basename(f), "by": os.getpid(), "at_once": job.get("at_once")}
     yield {"done": len(job.get("files") or [])}
 
 if "--serve" not in sys.argv:
@@ -158,6 +158,20 @@ class KeptTest(RegistryCase):
             self.assertFalse(kept.record("breeze", os.getpid(), 1))
             self.assertIsNone(kept.entry("breeze"))
             kept.forget("breeze")
+
+    def test_two_threads_of_a_step_can_change_the_registry_at_the_same_time(self):
+        # A registry with forty entries, and forty threads that each forget one: every entry goes, and the file
+        # still parses.
+        self.open_registry()
+        data = kept.load(self.registry)
+        data["kept"] = {f"p{n}": {"pid": 1, "born": 0.0, "port": 1} for n in range(40)}
+        kept._save(self.registry, data)
+        threads = [threading.Thread(target=kept.forget, args=(f"p{n}",)) for n in range(40)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(json.loads(self.registry.read_text(encoding="utf-8"))["kept"], {})
 
     def test_a_recorded_process_is_found_while_it_runs_and_ended_with_the_registry(self):
         self.open_registry()
@@ -350,6 +364,19 @@ class ServingTest(ServingCase):
         self.assertEqual({r["by"] for _, r in first + second}, {asr._served.pid})
         self.assertNotIn("index", first[0][1])
         self.assertEqual(asr._serve_starts, 1)
+
+    def test_a_job_says_how_many_files_to_hear_at_once_and_served_says_whether_a_process_serves(self):
+        # The serving process gets the count with every job, as a process that does one job gets it.
+        got = self.hear("a.wav", "b.wav")
+        self.assertEqual({r["at_once"] for _, r in got}, {asr.PARAKEET_AT_ONCE})
+        self.assertGreaterEqual(asr.PARAKEET_AT_ONCE, 1)
+
+        # served() is true while that process is there to hear the next job, and starts none with serving off.
+        self.assertTrue(asr.served())
+        self.assertEqual(asr._serve_starts, 1)
+        asr._served.kill()
+        with mock.patch.object(asr, "SERVE", False):
+            self.assertFalse(asr.served())
 
     def test_check_ready_and_the_model_check_use_the_serving_process(self):
         # check_ready starts no process of its own once one serves, and the check job reaches the server with

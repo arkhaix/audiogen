@@ -32,8 +32,8 @@ from unittest import mock
 REPO = Path(__file__).resolve().parent.parent
 NOW = 1_800_000_000.0
 KINDS = ("character-pass", "screenplay", "render", "check-takes", "cast", "bios", "look-pass", "draw", "pick-image",
-         "pick-voice", "say-as", "say-options", "voice-effect", "fetch", "add-royalroad", "add-epub", "reset-bible",
-         "sync-media", "prune-media")
+         "pick-voice", "say-as", "say-options", "voice-effect", "short-title", "fetch", "add-royalroad", "add-epub",
+         "reset-bible", "sync-media", "prune-media")
 NODES = (("laptop", ["breeze", "comfyui"], "windows", "nvidia"), ("mac", ["breeze"], "darwin", "metal"),
          ("arch", ["llm", "breeze"], "linux", "none"))
 SAMPLE = 120
@@ -158,6 +158,7 @@ def requests(root: Path) -> list[tuple[object, object]]:
     add("voice-effect", {"voice": "ann", "effect": "whisper"}, {"voice": "ann", "effect": "whisper", "level": 0.5},
         {"voice": "ann", "effect": "whisper", "level": 2}, {"voice": "ann", "clear": True},
         {"voice": "ann", "effect": "echo"}, {"voice": "Bad Id", "effect": "whisper"}, {"voice": "ann"})
+    add("short-title", {"short_title": "A Short One"}, {"clear": True}, {"short_title": "?"}, {"short_title": 7}, {})
     add("fetch", {}, {"chapters": "new", "limit": 5}, {"chapters": "3-4", "limit": 5, "no_refresh": True, "force": True},
         {"html": page, "chapter": 7}, {"html": page, "chapter": 7, "force": True}, {"html": page},
         {"html": "missing.html", "chapter": 7}, {"html": "../serial.yaml", "chapter": 7}, {"chapters": "x"})

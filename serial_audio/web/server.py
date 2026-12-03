@@ -284,6 +284,9 @@ class Handler(BaseHTTPRequestHandler):
         st = path.stat()
         size = st.st_size
         etag = f'"{int(st.st_mtime)}-{size}"'
+        if download:
+            # a browser that kept the answer saves the file under the name it kept
+            etag = f'{etag[:-1]}-{hashlib.sha256(download.encode("utf-8")).hexdigest()[:8]}"'
         text = path.suffix.lower() in GZIP_SUFFIXES
         if (text and GZIP_MIN <= size <= GZIP_MAX_FILE and not download and not self.headers.get("Range")
                 and self._takes_gzip()):
@@ -386,6 +389,7 @@ def get_state(h: Handler, q):
         snap["jobs"] = [_slim(j) for j in snap["jobs"]]
     if h.mirror is not None:
         snap["mirror"] = h.mirror.status()
+    snap["serial_names"] = views.serial_names()
     h._send_json(snap)
 
 

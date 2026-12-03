@@ -22,6 +22,8 @@ SERIAL_AUDIO_PHONE_MODEL: the ZIPA small CR-CTC folder, with model.int8.onnx and
     only when its folder exists, and the audio Python needs sherpa-onnx for them.
 SERIAL_AUDIO_MEDIA_MIRROR: the web app's copy of the audio the nodes made, which the app sets for the jobs it runs on
     its own machine. Unset on a node.
+SERIAL_AUDIO_HEAR_AHEAD: "0" on a node whose render should not hear each take while breeze-server makes the next
+    one. Unset means it does.
 
 Standard library only, because fx.py and breeze_join.py run under the audio Python without the package.
 """
@@ -68,6 +70,7 @@ PHONE_MODEL = _beside_parakeet("SERIAL_AUDIO_PHONE_MODEL", "zipa-small-crctc-300
 ASR = os.environ.get("SERIAL_AUDIO_ASR", "").strip().lower()
 MEDIA_MIRROR_ENV = "SERIAL_AUDIO_MEDIA_MIRROR"
 MEDIA_MIRROR = Path(os.environ[MEDIA_MIRROR_ENV].strip()) if os.environ.get(MEDIA_MIRROR_ENV, "").strip() else None
+HEAR_AHEAD = os.environ.get("SERIAL_AUDIO_HEAR_AHEAD", "").strip() != "0"
 
 
 def listening(url: str) -> bool:

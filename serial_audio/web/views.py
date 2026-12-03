@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import difflib
 import os
-import re
 import urllib.parse
 import wave
 from collections import Counter
@@ -13,7 +12,7 @@ import yaml
 
 from .. import images, library as lib
 from .. import looks as look_record
-from ..casting import NARRATOR_ID, needs_narrator
+from ..casting import NARRATOR_ID, has_voice, needs_narrator
 from ..comfy import ComfyError
 from ..breeze import TAKES_FILE
 from ..render import COMFY_OUTPUT, plan_engine, plan_slots
@@ -174,10 +173,6 @@ def _audio_file(slug: str, meta: dict) -> Path | None:
     return None
 
 
-def _file_safe(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", text)).strip(" .")
-
-
 def download_name(serial_title: str, number: int, width: int, title: str | None, suffix: str) -> str:
     """The name a chapter's audio is saved under, so an audiobook reader sorts chapters in order.
 
@@ -187,13 +182,21 @@ def download_name(serial_title: str, number: int, width: int, title: str | None,
     suffix: the audio file's suffix.
     Returns "<serial> - <NNN> - <title><suffix>", leaving out empty parts.
     """
-    parts = [_file_safe(serial_title or ""), f"{number:0{width}d}", _file_safe(title or "")]
+    parts = [lib.file_safe(serial_title or ""), f"{number:0{width}d}", lib.file_safe(title or "")]
     return " - ".join(p for p in parts if p)[:180].rstrip(" .") + suffix
 
 
-def book_folder(serial: dict, slug: str) -> str:
-    """The folder name a serial has in an audiobook player's library: its title, or its slug without one."""
-    return _file_safe(str(serial.get("title") or "")) or slug
+def book_folder(serial: dict, slug: str, short: bool = True) -> str:
+    """The folder name a serial has in an audiobook player's library.
+
+    serial: the serial.yaml record.
+    slug: the serial's slug, which names the folder when nothing else can.
+    short: False gives the folder of the serial's title, which it had before it got a short title.
+    Returns the name the serial goes by, or with short False its title, as a folder can be named. Returns slug
+    when that leaves nothing.
+    """
+    name = lib.display_title(serial) if short else str(serial.get("title") or "")
+    return lib.file_safe(name) or slug
 
 
 def book_file(number: int, numbers: list[int], meta: dict, suffix: str) -> str:
@@ -216,8 +219,24 @@ def chapter_download(slug: str, n: int) -> tuple[Path, str]:
         raise FileNotFoundError(f"chapter {n} of {slug} has no audio")
     serial = lib.load_serial(slug)
     width = max(3, len(str(max(lib.list_chapters(slug), default=n))))
-    return audio, download_name(serial.get("title") or slug, n, width, meta.get("title") or meta.get("label"),
+    return audio, download_name(lib.display_title(serial, slug), n, width, meta.get("title") or meta.get("label"),
                                 audio.suffix)
+
+
+def serial_names() -> dict[str, str]:
+    """The name each serial goes by, by slug. A serial whose record can't be read goes by its slug. Never raises."""
+    out = {}
+    try:
+        slugs = _serial_slugs()
+    except OSError:
+        return out
+    for slug in slugs:
+        try:
+            serial = _yaml(lib.serial_dir(slug) / "serial.yaml", {})
+        except (OSError, ValueError, yaml.YAMLError):
+            serial = None
+        out[slug] = lib.display_title(serial if isinstance(serial, dict) else {}, slug)
+    return out
 
 
 def serials() -> list[dict]:
@@ -238,7 +257,7 @@ def serials() -> list[dict]:
         # A chapter imported from a saved page can be one that the index, which serial.yaml counts, doesn't have.
         known = serial.get("chapters")
         on_disk = sum(counts.values())
-        out.append({"slug": slug, "title": serial.get("title") or slug, "subtitle": serial.get("subtitle"),
+        out.append({"slug": slug, "title": lib.display_title(serial, slug), "subtitle": serial.get("subtitle"),
                     "author": serial.get("author"), "source": (serial.get("source") or {}).get("type"),
                     "known": known and max(known, on_disk), "on_disk": on_disk, "status": dict(counts),
                     "words": words, "audio_seconds": round(seconds), "voices_pending": pending})
@@ -293,8 +312,9 @@ def serial_detail(slug: str, minutes_per_line: float) -> dict:
               for c in index.get("chapters") or [] if c["number"] not in have]
     incoming_dir = INCOMING / slug
     incoming = sorted(p.name for p in incoming_dir.iterdir() if p.is_file()) if incoming_dir.is_dir() else []
-    return {"serial": serial, "chapters": rows, "remote": remote, "index_checked": index.get("checked_at"),
-            "folder": book_folder(serial, slug),
+    return {"serial": serial, "title": lib.display_title(serial, slug), "chapters": rows, "remote": remote,
+            "index_checked": index.get("checked_at"),
+            "folder": book_folder(serial, slug), "folder_of_title": book_folder(serial, slug, short=False),
             "voices_pending": sum(1 for v in voices.values() if v.get("status") != "approved"),
             "characters": len(chars), "incoming": incoming, "minutes_per_line": minutes_per_line,
             "render_engine": engine, "render_runner": runner}
@@ -380,7 +400,7 @@ def chapter_detail(slug: str, n: int) -> dict:
                     "pronunciations": raw.get("pronunciations") or []}
     numbers = lib.list_chapters(slug)
     i = numbers.index(n)
-    return {"slug": slug, "title": serial.get("title"), "meta": meta, "text": text, "author_notes": notes,
+    return {"slug": slug, "title": lib.display_title(serial, slug), "meta": meta, "text": text, "author_notes": notes,
             "script": script, "cast": cast, "plan_notes": plan_notes,
             "audio": lib_media(audio) if audio else None,
             "render_log": read_tail(log, 40_000) if log.is_file() else None,
@@ -676,7 +696,7 @@ def voices(slug: str) -> dict:
     policy = set((serial.get("casting_policy") or {}).get("dedicated_voice_for") or ["major", "recurring"])
     uncast = []
     for cid, c in chars.items():
-        if c.get("voice_id"):
+        if has_voice(serial, cid, c):
             continue
         uncast.append({"id": cid, "name": c.get("name"), "importance": c.get("importance"),
                        "speaks": c.get("speaks", True), "chapters": len(c.get("chapters_present") or []),
@@ -686,8 +706,10 @@ def voices(slug: str) -> dict:
                        "brief": briefs.get(cid)})
     uncast.sort(key=lambda u: (not u["policy"], IMPORTANCE_ORDER.get(u["importance"], 9), -(u["chapters"] or 0)))
     top = max(seeds, default=0)
+    narrated_by = (serial.get("narration") or {}).get("narrator_character_id")
     return {"voices": out, "uncast": uncast, "next_seed": (top // 1000 + 1) * 1000 if top else 1000,
             "needs_narrator": needs_narrator(serial), "narrator_voice_id": serial.get("narrator_voice_id"),
+            "narrator_open": not serial.get("narrator_voice_id") and narrated_by in (None, "", NARRATOR_ID),
             "effects": serial.get("voice_effects") or {}}
 
 

@@ -1,6 +1,6 @@
 """Paths and record I/O for the library.
 
-library/<slug>/serial.yaml            the serial: title, source, narration, casting policy
+library/<slug>/serial.yaml            the serial: title, short title, source, narration, casting policy
 library/<slug>/bible/characters.yaml  id -> character record (grows chapter by chapter)
 library/<slug>/bible/pronunciations.yaml
 library/<slug>/chapters/0001/text.md  cleaned chapter text, immutable once ingested
@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LIBRARY = ROOT / "library"
 PROMPTS = ROOT / "prompts"
 SCHEMAS = ROOT / "schemas"
+SHORT_TITLE_MAX = 60
 
 
 def now_iso() -> str:
@@ -85,6 +86,79 @@ def load_serial(slug: str) -> dict:
 
 def save_serial(slug: str, data: dict) -> None:
     save_yaml(serial_dir(slug) / "serial.yaml", data)
+
+
+def file_safe(text: str) -> str:
+    """text as a file or a folder can be named on a phone, on Windows and on a Mac. It can be empty."""
+    return re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", text)).strip(" .")
+
+
+def display_title(serial: dict, slug: str = "") -> str:
+    """The name a serial goes by where the app shows it and in the names of its downloads.
+
+    serial: the serial.yaml record.
+    slug: the serial's slug.
+    Returns its short title, else its title, else slug.
+    """
+    return str(serial.get("short_title") or serial.get("title") or slug)
+
+
+def check_short_title(slug: str, text: str) -> str:
+    """The short title as serial.yaml keeps it, with each run of whitespace as one space.
+
+    slug: the serial it is for.
+    text: the short title as it was typed.
+    Raises ValueError when it has no letter or digit, has a control character, has more than SHORT_TITLE_MAX
+    characters, or gives the folder name that another serial's short title or title gives.
+    """
+    text = re.sub(r"\s+", " ", str(text)).strip()
+    if not any(c.isalnum() for c in text):
+        raise ValueError("a short title needs a letter or a digit")
+    if any(unicodedata.category(c).startswith("C") for c in text):
+        raise ValueError("a short title can't have a control character")
+    if len(text) > SHORT_TITLE_MAX:
+        raise ValueError(f"a short title has at most {SHORT_TITLE_MAX} characters")
+    mine = file_safe(text).casefold()
+    for folder in sorted(LIBRARY.iterdir()) if LIBRARY.is_dir() else []:
+        try:
+            other = load_yaml(folder / "serial.yaml") if folder.name != slug else None
+        except (OSError, ValueError, yaml.YAMLError):
+            continue
+        if not isinstance(other, dict):
+            continue
+        goes_by = display_title(other, folder.name)
+        # a device can still have the folder of a title that its serial no longer goes by
+        for name in (goes_by, str(other.get("title") or "")):
+            theirs = file_safe(name) or folder.name
+            if theirs.casefold() != mine:
+                continue
+            if name == goes_by and name.casefold() == text.casefold():
+                raise ValueError(f"the serial {folder.name} goes by {name!r} already")
+            raise ValueError(f"the serial {folder.name} is saved in the folder {theirs!r} on a device, and this "
+                             f"short title gives the same folder")
+    return text
+
+
+def set_short_title(slug: str, text: str | None) -> str | None:
+    """Sets or removes the short title of a serial, which display_title() answers with in place of its title.
+
+    slug: the serial.
+    text: the short title, or None to remove it.
+    Returns the short title the serial has now, or None. Leaves serial.yaml as it was when nothing changes. A
+    reader of serial.yaml gets the old record or the new one whole.
+    Raises ValueError on a short title that check_short_title() refuses, and FileNotFoundError when the serial
+    does not exist.
+    """
+    serial = load_serial(slug)
+    text = None if text is None else check_short_title(slug, text)
+    if serial.get("short_title") == text:
+        return text
+    if text is None:
+        del serial["short_title"]
+    else:
+        serial["short_title"] = text
+    replace_yaml(serial_dir(slug) / "serial.yaml", serial)
+    return text
 
 
 def load_chapter(slug: str, number: int) -> tuple[dict, str]:

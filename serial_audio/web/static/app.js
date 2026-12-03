@@ -214,6 +214,45 @@ async function bookRoot() {
   return root;
 }
 
+// The folder a serial's chapters are in on this device. A device that saved them before a serial could have a
+// short title kept no record of the folder, which was the one of the serial's title.
+const savedIn = (slug, sd) => store.get(`savedIn:${slug}`, null) || sd.folder_of_title || sd.folder;
+
+// Whether chapters of the serial are saved on this device under another folder name than the serial has now.
+const savedElsewhere = (slug, sd) => savedIn(slug, sd) !== sd.folder && Object.keys(store.get(`saved:${slug}`, {})).length > 0;
+
+// null for a folder or a file that is not there. Any other failure is thrown.
+const gone = (err) => {
+  if (err.name === "NotFoundError") return null;
+  throw err;
+};
+
+// Moves the chapters that were saved under the serial's earlier folder name into the folder it has now, and
+// removes the earlier folder when that leaves it empty. A chapter deleted from the folder stays deleted. Returns
+// how many it moved. A chapter that can't be read fails the move, which the next press takes up again.
+async function moveSaved(root, slug, sd) {
+  const was = savedIn(slug, sd);
+  const old = was === sd.folder ? null : await root.getDirectoryHandle(was).catch(gone);
+  const folder = old ? await root.getDirectoryHandle(sd.folder, { create: true }) : null;
+  let moved = 0;
+  // two names that differ only in case are one folder on a disk that ignores case
+  if (old && !(await old.isSameEntry(folder))) {
+    for (const { name } of Object.values(store.get(`saved:${slug}`, {}))) {
+      const file = await old.getFileHandle(name).then((h) => h.getFile()).catch(gone);
+      if (!file) continue;
+      const out = await (await folder.getFileHandle(name, { create: true })).createWritable();
+      await out.write(file);
+      await out.close();
+      await old.removeEntry(name);
+      moved += 1;
+    }
+    // a folder that still holds a file stays
+    await root.removeEntry(was).catch(() => null);
+  }
+  store.set(`savedIn:${slug}`, sd.folder);
+  return moved;
+}
+
 // Writes each chapter that is new, or rendered again, since it was last saved. A chapter deleted from the folder
 // stays deleted. Returns how many it wrote.
 async function saveChapters(root, slug, sd, onProgress) {
@@ -877,7 +916,7 @@ VIEWS.library = (d) => {
 
 VIEWS.serial = (d, r) => {
   const sd = d.serial;
-  document.title = `${sd.serial.title} · Serial Audio`;
+  document.title = `${sd.title} · Serial Audio`;
   let body;
   if (r.tab === "cast") body = castTab(sd, d.extra, r.slug);
   else if (r.tab === "bible") body = bibleTab(d.extra);
@@ -892,11 +931,12 @@ function serialHead(sd, tab) {
   const rendered = sd.chapters.filter((c) => c.status === "rendered");
   const secs = rendered.reduce((t, c) => t + (c.audio?.seconds || 0), 0);
   const nar = s.narration?.point_of_view ? s.narration.point_of_view.replace("_", " ") : "";
-  const sub = [s.subtitle, s.author, nar && `${nar} narration`].filter(Boolean).map(esc).join(" · ");
+  const sub = [s.short_title && s.title, s.subtitle, s.author, nar && `${nar} narration`].filter(Boolean).map(esc).join(" · ");
   const tabLink = (name, label, extra = "") => `<a href="#/s/${esc(s.slug)}${name === "chapters" ? "" : "/" + name}" class="${tab === name ? "on" : ""}">${label}${extra}</a>`;
   return `<div class="crumbs"><a href="#/">Library</a></div>
     <div class="page-head">
-      <div><h1>${esc(s.title)}</h1><div class="sub">${sub}${src.url ? ` · <a href="${esc(src.url)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>
+      <div><h1>${esc(sd.title)}</h1><div class="sub">${sub}${src.url ? ` · <a href="${esc(src.url)}" target="_blank" rel="noopener">source</a>` : ""}
+        <button class="sm ghost" data-act="short-title">Short title…</button></div></div>
       <div class="stats">
         <div class="stat"><b>${sd.chapters.length}</b><span>on disk${s.chapters ? ` of ${s.chapters}` : ""}</span></div>
         <div class="stat"><b>${rendered.length}</b><span>rendered</span></div>
@@ -909,6 +949,22 @@ function serialHead(sd, tab) {
       ${tabLink("bible", "Bible", ` <span class="muted small">${sd.characters}</span>`)}
       ${tabLink("names", "Names")}
     </nav>`;
+}
+
+function openShortTitle(sd, slug) {
+  const s = sd.serial;
+  openDialog({
+    title: "Short title",
+    body: `<p class="small muted">A shorter name for this serial. The app shows it in place of the title, a downloaded chapter has it in its file name, and the folder of the chapters saved to a device is named after it. Leave it empty to go by the title again.</p>
+      <label class="field"><span>Short title</span><input type="text" name="short" value="${esc(s.short_title || "")}" autocomplete="off"></label>
+      <p class="small muted">Title: ${esc(s.title)}</p>`,
+    submit: "Queue",
+    onSubmit: async (form) => {
+      const short = field(form, "short").value.trim();
+      if (short === (s.short_title || "")) return;
+      await queue([{ kind: "short-title", params: short ? { slug, short_title: short } : { slug, clear: true } }]);
+    },
+  });
 }
 
 // The chapter to go on with: the one last played on this device, the one after it when that one ended, or without
@@ -965,7 +1021,7 @@ function continueBar(sd, slug) {
   if (!at) return "";
   const { c, pos } = at;
   const title = `${c.label}: ${c.title}`;
-  return `<div class="panel pad continue">${playBtn(c.audio.url, title, true, false, sd.serial.title)}
+  return `<div class="panel pad continue">${playBtn(c.audio.url, title, true, false, sd.title)}
       <div class="grow"><div class="small muted">Continue</div>
         <a href="#/s/${esc(slug)}/c/${c.number}">${c.number}. ${esc(c.title || c.label)}</a>${pos > 5 ? ` <span class="resume nowrap">at ${clock(pos)}</span>` : ""}</div>
       <button class="sm ghost" data-act="ch-jump" data-n="${c.number}">Show in the list</button></div>`;
@@ -992,13 +1048,14 @@ function chaptersTab(sd, slug) {
         : `<tr class="part"><td colspan="7"><button type="button" class="fold" data-act="part" data-part="${esc(c.part)}" aria-expanded="${!folds.has(String(c.part))}">`
           + `<span class="mark">${folds.has(String(c.part)) ? "▸" : "▾"}</span><span>${esc(c.part_title)} <span class="facts-line">· ${esc(facts)}</span></span></button></td></tr>`;
     }
-    if (shown.has(c)) html += chapterRow(c, slug, sel, sd.serial.title);
+    if (shown.has(c)) html += chapterRow(c, slug, sel, sd.title);
   }
   const allOn = rows.length > 0 && rows.every((c) => sel.has(c.number));
   const filters = ["all", ...STATUSES].map((st) => `<button class="${f === st ? "on" : ""}" data-act="filter" data-status="${st}">${st}${st === "all" ? "" : ` ${counts[st] || 0}`}</button>`).join("");
   const fresh = canSaveToFolder ? unsaved(slug, sd).length : 0;
+  const moving = canSaveToFolder && savedElsewhere(slug, sd);
   const saveBtn = canSaveToFolder && sd.chapters.some((c) => c.audio)
-    ? `<button class="sm ghost" data-act="save-folder" ${fresh ? "" : "disabled"} title="Write the rendered chapters into a folder on this device, for an audiobook player that reads one folder per book">${fresh ? `Save ${fresh} to this device` : "All saved to this device"}</button>` : "";
+    ? `<button class="sm ghost" data-act="save-folder" ${fresh || moving ? "" : "disabled"} title="Write the rendered chapters into a folder on this device, for an audiobook player that reads one folder per book">${fresh ? `Save ${fresh} to this device` : moving ? "Rename the folder on this device" : "All saved to this device"}</button>` : "";
   return `${continueBar(sd, slug)}<div class="panel">
       <div class="toolbar">
         <label class="inline"><input type="checkbox" data-change="sel-all" ${allOn ? "checked" : ""} aria-label="Select all shown"> <span class="small">${sel.size ? `${sel.size} selected` : "Select"}</span></label>
@@ -1491,12 +1548,14 @@ function castTab(sd, v, slug) {
     </tr>`).join("");
   return `
     ${pending.length ? `<div class="notice info">${plural(pending.length, "voice is", "voices are")} waiting for you to listen. Approve the take you like, file another candidate, or recast with a new description.</div>` : ""}
+    ${v.narrator_open ? `<div class="notice info">This serial has no narrator voice yet. ${v.needs_narrator ? "A cast for everyone designs one, or you can" : "Before its first cast you can"} <button class="sm" data-act="copy-voice-open" data-id="narrator">copy a voice…</button></div>` : ""}
     ${bioNote}
     ${pending.length ? `<div class="section-head"><h2>To review</h2></div><div class="voices">${pending.map((x) => voiceCard(x, slug)).join("")}</div>` : ""}
     <div class="section-head"><h2>Approved</h2><span class="muted small">${approved.length ? "" : "none yet"}</span></div>
     ${approved.length ? `<div class="panel">${approved.map((x) => voiceRow(x, slug)).join("")}</div>` : ""}
     <div class="section-head"><h2>No voice yet</h2>
       <div class="row tight">
+        <button class="sm" data-act="copy-voice-open" ${usel.size === 1 ? "" : "disabled"} title="Select one character, and give it a voice that another serial has">Copy a voice to the selected…</button>
         <button class="sm" data-act="cast-open" data-mode="sel" ${usel.size ? "" : "disabled"}>Cast selected…</button>
         <button class="sm primary" data-act="cast-open" data-mode="all">Cast everyone who needs a voice…</button>
       </div></div>
@@ -1527,13 +1586,14 @@ function voiceCard(x, slug) {
     chosen.score != null && `match ${Number(chosen.score).toFixed(2)}`,
     x.chapters && `in ${plural(x.chapters, "chapter")}`,
     x.rendered_in.length && `rendered in ${esc(rangeText(x.rendered_in))}`,
+    x.copied_from && `copied from ${esc(x.copied_from.id)} of ${esc(titled(x.copied_from.slug))}`,
     x.effect && `<span class="tag">${esc(x.effect.effect)} effect</span>`,
   ].filter(Boolean).join(" · ");
   const bio = x.bio || [x.role, x.description].filter(Boolean).join(" ");
   const rounds = () => x.history.slice().reverse().map((h) => `<div class="round">
       <div class="small muted">Earlier round${h.replaced_at ? `, replaced ${esc(when(h.replaced_at))}` : ""}${h.why_replaced ? `: ${esc(h.why_replaced)}` : ""}</div>
       <div class="instruct small">${esc(h.instruct)}</div>
-      ${candidates(x, h.candidates, null)}</div>`).join("");
+      ${candidates(x, h.candidates, null, h.replaced_at)}</div>`).join("");
   const count = x.candidates.length + x.history.reduce((t, h) => t + (h.candidates || []).length, 0);
   return `<div class="panel voice${x.status !== "approved" ? " pending" : ""}">
       <div class="who">${x.media ? playBtn(x.media.url, `${x.name}, filed voice`) : ""}
@@ -1550,21 +1610,25 @@ function voiceCard(x, slug) {
       <div class="actions">
         ${x.status !== "approved" ? `<button class="sm primary" data-act="pick" data-id="${esc(x.id)}" data-seed="${esc(x.seed)}" data-approve="1">Approve</button>` : ""}
         <button class="sm" data-act="recast" data-id="${esc(x.id)}">Recast…</button>
+        <button class="sm" data-act="copy-voice-open" data-id="${esc(x.id)}">Copy a voice…</button>
         ${x.bio ? jobButton("Rewrite bio", "bios", { slug, characters: [x.id], redo: true, ...storedLLM() }) : ""}
       </div>
     </div>`;
 }
 
-function candidates(x, list, current) {
+// The candidates of one round of a voice. An earlier round has the time it was replaced, which names it in a pick,
+// because two rounds can have a candidate of one seed.
+function candidates(x, list, current, round) {
+  const from = round ? ` data-round="${esc(round)}"` : "";
   return (list || []).map((c) => {
     const isCurrent = c.seed === current;
     const btns = [];
-    if (!isCurrent) btns.push(`<button class="sm" data-act="pick" data-id="${esc(x.id)}" data-seed="${c.seed}" title="File this take and keep the status">File</button>`);
-    if (!isCurrent || x.status !== "approved") btns.push(`<button class="sm" data-act="pick" data-id="${esc(x.id)}" data-seed="${c.seed}" data-approve="1">${isCurrent ? "Approve" : "File and approve"}</button>`);
+    if (!isCurrent) btns.push(`<button class="sm" data-act="pick" data-id="${esc(x.id)}" data-seed="${c.seed}"${from} title="File this take and keep the status">File</button>`);
+    if (!isCurrent || x.status !== "approved") btns.push(`<button class="sm" data-act="pick" data-id="${esc(x.id)}" data-seed="${c.seed}"${from} data-approve="1">${isCurrent ? "Approve" : "File and approve"}</button>`);
     return `<div class="cand${isCurrent ? " chosen" : ""}">
       ${c.media ? playBtn(c.media.url, `${x.name}, seed ${c.seed}`) : `<span class="small muted">no clip</span>`}
-      <div><div>seed ${esc(c.seed)} · match ${Number(c.score).toFixed(2)}${c.clipped ? " · clipped" : ""}${isCurrent ? " · filed" : ""}</div>
-        ${Number(c.score) < 0.999 ? `<div class="tr">heard: ${esc(c.transcript)}</div>` : ""}</div>
+      <div><div>seed ${esc(c.seed)}${c.score != null ? ` · match ${Number(c.score).toFixed(2)}` : ""}${c.clipped ? " · clipped" : ""}${isCurrent ? " · filed" : ""}</div>
+        ${c.score != null && Number(c.score) < 0.999 ? `<div class="tr">heard: ${esc(c.transcript)}</div>` : ""}</div>
       <div class="btns">${btns.join("")}</div></div>`;
   }).join("");
 }
@@ -1624,6 +1688,64 @@ function openCast(slug, ids, v) {
       }
       await queue([{ kind: "cast", params }]);
       uselFor(slug).clear();
+    },
+  });
+}
+
+// Gives one id of a serial, the narrator or a character, a voice that another serial has, or another voice of
+// this one. The dialog lists the voices of the serial that is picked, and plays the one that is picked.
+async function openCopyVoice(slug, id, v) {
+  const x = v.voices.find((y) => y.id === id);
+  const name = x?.name || (id === "narrator" ? "Narrator" : v.uncast.find((u) => u.id === id)?.name || id);
+  const { serials } = S.data.library && !S.stale.has("library") ? S.data.library : await get("/api/serials");
+  const kept = store.get("voiceFrom", "");
+  const first = (serials.find((s) => s.slug === kept) || serials.find((s) => s.slug !== slug) || serials[0]).slug;
+  const token = String(Date.now());
+  const found = {};
+  let listed = null;
+  const picked = (form) => (found[field(form, "from").value] || []).find((y) => y.id === field(form, "voice").value);
+  const fill = async (form) => {
+    const from = field(form, "from").value;
+    if (!found[from]) {
+      $("#dlg-submit").disabled = true;
+      const got = (await voicesFor(from)).voices.filter((y) => from !== slug || y.id !== id);
+      found[from] = got;
+    }
+    // The answer can come after another serial was picked, or after the dialog was closed.
+    if (field(form, "token")?.value !== token || field(form, "from").value !== from) return;
+    if (listed !== from) {
+      const same = found[from].some((y) => y.id === id) ? id : found[from][0]?.id;
+      field(form, "voice").innerHTML = options(found[from].map((y) => [y.id, `${y.name} · ${y.status}`]), same);
+      listed = from;
+    }
+    const y = picked(form);
+    $("#copy-preview").innerHTML = !y ? `<span class="small muted">This serial has no voice to copy.</span>`
+      : `<div class="who">${y.media ? playBtn(y.media.url, `${y.name}, filed voice`) : ""}
+          <div class="grow"><b>${esc(y.name)}</b><div class="small muted">seed ${esc(y.seed)}${y.rendered_in.length ? ` · rendered in ${esc(rangeText(y.rendered_in))}` : ""}</div></div>
+          <span class="pill ${esc(y.status)}">${esc(y.status)}</span></div>
+        <div class="instruct open">${esc(y.instruct)}</div>`;
+    $("#dlg-submit").disabled = !y;
+  };
+  openDialog({
+    title: `Copy a voice to ${name}`,
+    body: `<p class="small muted">Gives ${esc(name)} a voice that another serial has, or another voice of this one. It is a copy, so a later recast there doesn't change it here.${x ? " The current voice moves to an earlier round, where you can still pick it." : ""}</p>
+      <input type="hidden" name="token" value="${token}">
+      <label class="field"><span>Serial</span><select name="from">${options(serials.map((s) => [s.slug, s.title]), first)}</select></label>
+      <label class="field"><span>Voice</span><select name="voice"></select></label>
+      <div class="panel voice" id="copy-preview"><span class="small muted">Loading…</span></div>
+      ${id === "narrator" && !x && !v.needs_narrator ? `<p class="small muted">No character pass has read this serial yet, so nobody knows who narrates it. If a named character turns out to narrate it, copy this voice to that character too, or the narration and the character's own lines are in two voices.</p>` : ""}
+      ${x ? `<label class="field"><span>Why replace it (kept with the old voice)</span><input type="text" name="note" placeholder="too young, too nasal, ..."></label>` : ""}
+      ${x?.rendered_in.length ? `<p class="small muted">The current voice has lines in ${x.rendered_in.length > 1 ? "chapters" : "chapter"} ${esc(rangeText(x.rendered_in))}. The next render of a chapter makes those lines again.</p>` : ""}`,
+    submit: "Queue",
+    onInput: (form) => { fill(form).catch((e) => toast(e.message, true)); },
+    onSubmit: async (form) => {
+      const from = field(form, "from").value;
+      const y = listed === from ? picked(form) : null;
+      if (!y) throw new Error("Pick a voice to copy.");
+      store.set("voiceFrom", from);
+      await queue([{ kind: "copy-voice", params: { slug, character: id, from, voice: y.id, seed: y.seed ?? undefined,
+        note: field(form, "note")?.value.trim() || undefined } }]);
+      uselFor(slug).delete(id);
     },
   });
 }
@@ -2191,7 +2313,7 @@ const GRIP_ICON = `<svg viewBox="0 0 10 16" width="10" height="16" aria-hidden="
 
 function jobRow(j) {
   const meta = [];
-  if (j.slug) meta.push(esc(j.slug));
+  if (j.slug) meta.push(esc(S.state.serial_names?.[j.slug] || j.slug));
   if (j.status === "queued") {
     meta.push(`queued ${esc(when(j.created))}`);
     if (j.estimate) meta.push(`about ${span(j.estimate)}${j.on ? ` on ${esc(j.on)}` : ""}`);
@@ -2270,6 +2392,7 @@ const ACT = {
   "dlg-close": () => $("#dlg").close(),
   "log-close": closeLog,
   "sel-none": () => { selFor(S.route.slug).clear(); paint(); },
+  "short-title": () => openShortTitle(S.data[routeKey(S.route)].serial, S.route.slug),
   "save-folder": async (el) => {
     const slug = S.route.slug;
     const sd = S.data[routeKey(S.route)].serial;
@@ -2282,8 +2405,19 @@ const ACT = {
     }
     el.disabled = true;
     try {
+      if (savedElsewhere(slug, sd)) el.textContent = "Moving the saved chapters…";
+      // a move that fails doesn't keep the new chapters from being saved, and the next press tries it again
+      let moved = 0;
+      let stuck = null;
+      try {
+        moved = await moveSaved(root, slug, sd);
+      } catch (err) {
+        stuck = err;
+      }
       const n = await saveChapters(root, slug, sd, (i, total) => { el.textContent = `Saving ${i} of ${total}…`; });
-      toast(n ? `Saved ${plural(n, "chapter")} to ${root.name}/${sd.folder}. Update the library in the audiobook player.` : "Nothing new to save");
+      const where = `${root.name}/${sd.folder}. Update the library in the audiobook player.`;
+      if (stuck) throw new Error(`${n ? `Saved ${plural(n, "chapter")} to ${root.name}/${sd.folder}. ` : ""}The chapters saved earlier could not be moved there: ${stuck.message}`);
+      toast(n ? `Saved ${plural(n, "chapter")} to ${where}` : moved ? `Moved ${plural(moved, "chapter")} to ${where}` : "Nothing new to save");
     } finally {
       paint();
     }
@@ -2332,6 +2466,7 @@ const ACT = {
   },
   pick:(el) => queue([{ kind: "pick-voice", params: {
     slug: S.route.slug, character: el.dataset.id, seed: Number(el.dataset.seed), approve: el.dataset.approve === "1",
+    round: el.dataset.round || undefined,
   } }]),
   recast: (el) => {
     const v = S.data[routeKey(S.route)].extra;
@@ -2341,6 +2476,8 @@ const ACT = {
     const v = S.data[routeKey(S.route)].extra;
     openCast(S.route.slug, el.dataset.mode === "sel" ? [...uselFor(S.route.slug)] : [], v);
   },
+  "copy-voice-open": (el) => openCopyVoice(S.route.slug, el.dataset.id || [...uselFor(S.route.slug)][0],
+    S.data[routeKey(S.route)].extra),
   "bible-imp": (el) => { S.bibleImp = el.dataset.imp; paint(); },
   "bible-art": (el) => { S.bibleArt = el.dataset.art; paint(); },
   zoom: (el) => {

@@ -110,6 +110,7 @@ class Kind:
     no_chapter_input: bool = False  # it changes nothing a chapter job reads
     no_script_input: bool = False   # it changes nothing a screenplay reads
     voice_reader: bool = False      # a chapter job that reads the voices a cast files
+    voice_writer: bool = False      # it files a voice, the record and the clip, which a copy to another serial reads
 
     # The text that marks its ComfyUI prompts in their graphs, with {slug} and {chapter}, or None when it queues none
     marker: str | None = None
@@ -125,7 +126,7 @@ KINDS: dict[str, Kind] = {
     "check-takes": Kind(heavy=True, backlog_beside=True, chapter=True, voice_reader=True,
                         marker="breeze/{slug}/ch{chapter:04d}/", stages=_one("breeze")),
     "cast": Kind(heavy=True, writes_bible=True, serial_wide=True, config_writer=True, no_script_input=True,
-                 marker="cast/{slug}/", stages=_cast),
+                 voice_writer=True, marker="cast/{slug}/", stages=_cast),
     "bios": Kind(heavy=True, writes_bible=True, llm=True, serial_wide=True, config_writer=True, no_script_input=True,
                  stages=_one("llm")),
     "look-pass": Kind(heavy=True, llm=True, look=True, no_chapter_input=True, stages=_one("llm")),
@@ -133,11 +134,15 @@ KINDS: dict[str, Kind] = {
                  stages=_draw),
     "pick-image": Kind(look=True, no_chapter_input=True),
     "style": Kind(look=True, no_chapter_input=True),
-    "pick-voice": Kind(serial_wide=True, config_writer=True, no_script_input=True),
+    "pick-voice": Kind(serial_wide=True, config_writer=True, no_script_input=True, voice_writer=True),
+    "copy-voice": Kind(writes_serial=True, serial_wide=True, config_writer=True, no_script_input=True,
+                       voice_writer=True),
     "say-as": Kind(serial_wide=True, config_writer=True),
     "say-options": Kind(heavy=True, render_neutral=True, serial_wide=True, config_writer=True, no_chapter_input=True,
                         stages=_say_options),
     "voice-effect": Kind(writes_serial=True, serial_wide=True, config_writer=True, no_script_input=True),
+    "short-title": Kind(writes_serial=True, serial_wide=True, config_writer=True, no_chapter_input=True,
+                        no_script_input=True),
     "fetch": Kind(serial_wide=True),
     "add-royalroad": Kind(),
     "add-epub": Kind(),
@@ -164,9 +169,10 @@ def stages(job: dict) -> list[dict] | None:
     the briefs cached and calls no LLM. Only a Qwen cast needs a ComfyUI node. The options of a term are proposed on
     a Claude node and then said on a breeze node, and a job that only says options, again or with one spelling
     added, is the breeze stage alone. A take check runs on any breeze node, and picking a voice runs on the app's
-    machine, from the media mirror. A draw writes its descriptions on a Claude node and paints on a ComfyUI node,
-    which asks no LLM, and a draw from a description that came with the job is the ComfyUI stage alone, unless
-    its style still needs a text from the style pass. A style job runs on the app's machine.
+    machine, from the media mirror. So does copying a voice from another serial, from the library. A draw writes
+    its descriptions on a Claude node and paints on a ComfyUI node, which asks no LLM, and a draw from a
+    description that came with the job is the ComfyUI stage alone, unless its style still needs a text from the
+    style pass. A style job runs on the app's machine.
     """
     name, args = job["kind"], list(job["args"])
     kind = KINDS.get(name)

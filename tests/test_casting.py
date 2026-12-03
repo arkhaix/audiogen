@@ -2,10 +2,14 @@
 casting bios, with a fake LLM."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,6 +21,7 @@ from serial_audio.llm import LLMError, PassResult
 from serial_audio.web.exchange import mirror_rel
 
 SLUG = "design-test"
+SOURCE = "source-test"
 SAMPLE = "I have waited a hundred and fifty years for this."
 BRIEF = {"id": "meredith", "instruct": "A woman in her late twenties with a low alto voice.", "sample_text": SAMPLE}
 
@@ -428,6 +433,392 @@ class BreezeCastTest(unittest.TestCase):
             staged.unlink()
             self.assertEqual(render.stage_drama3_voices(SLUG, {"meredith"}), ["meredith"])
             self.assertTrue(staged.is_file())
+
+    def source_serial(self, seeds=(7000, 7001)) -> Path:
+        """Makes a second serial, SOURCE, with a narrator voice from before Breeze design that has a Drama 3 voice
+        file and an earlier round, and a Breeze voice, keeper, whose candidates are files here with these seeds,
+        filed from the last. Returns its voices folder."""
+        lib.save_serial(SOURCE, {"title": "Source Test", "narration": {"point_of_view": "third_person"},
+                                 "narrator_voice_id": "narrator"})
+        voices = lib.serial_dir(SOURCE) / "voices"
+        out = Path(self.tmp.name) / "output" / "breeze" / "cast" / SOURCE
+        out.mkdir(parents=True)
+        voices.mkdir(parents=True)
+        (voices / "narrator.flac").write_bytes(b"their narrator")
+        (voices / "narrator.safetensors").write_bytes(b"their drama 3 voice")
+        lib.save_yaml(voices / "narrator.yaml", {
+            "id": "narrator", "character_id": None, "status": "approved", "source": casting.SOURCES["qwen"],
+            "instruct": "A deep baritone.", "sample_text": "The lamps had burned low.", "seed": 4001,
+            "clip": "narrator.flac", "drama3_voice": "narrator.safetensors",
+            "comfy_voice": f"{SOURCE}/narrator.safetensors",
+            "candidates": [{"seed": 4000, "clip": "D:\\nowhere\\n_4000.flac", "score": 0.9},
+                           {"seed": 4001, "clip": "D:\\nowhere\\n_4001.flac", "score": 1.0}],
+            "chosen": 1, "created_at": "2026-11-01T10:00:00+00:00",
+            "history": [{"instruct": "An older narrator.", "seed": 3000, "candidates": []}]})
+        candidates = []
+        for seed in seeds:
+            (out / f"keeper_s{seed}.wav").write_bytes(b"keeper %d" % seed)
+            candidates.append({"seed": seed, "clip": str(out / f"keeper_s{seed}.wav"), "score": 1.0})
+        (voices / "keeper.wav").write_bytes(b"keeper %d" % seeds[-1])
+        lib.save_yaml(voices / "keeper.yaml", {
+            "id": "keeper", "character_id": "keeper", "status": "auto", "engine": "breeze",
+            "source": casting.SOURCES["breeze"], "instruct": "A dry old man.", "sample_text": "Mind the stairs.",
+            "seed": seeds[-1], "clip": "keeper.wav", "candidates": candidates, "chosen": len(seeds) - 1,
+            "created_at": "2026-11-20T10:00:00+00:00", "asr": "parakeet"})
+        return voices
+
+    def own_narrator(self) -> Path:
+        """Gives SLUG a narrator voice of its own, seed 1000 with status auto, and returns its voices folder."""
+        voices = lib.serial_dir(SLUG) / "voices"
+        (voices / "narrator.wav").write_bytes(b"our narrator")
+        lib.save_yaml(voices / "narrator.yaml", {
+            "id": "narrator", "character_id": None, "status": "auto", "engine": "breeze",
+            "source": casting.SOURCES["breeze"], "instruct": "A friendly baritone.", "sample_text": "The kettle whistled.",
+            "seed": 1000, "clip": "narrator.wav", "candidates": [{"seed": 1000, "clip": "x.wav", "score": 1.0}],
+            "chosen": 0, "created_at": "2026-11-10T10:00:00+00:00", "asr": "parakeet"})
+        return voices
+
+    def test_a_copy_files_another_serial_s_voice_with_its_clip(self):
+        theirs, ours = self.source_serial(), self.own_narrator()
+        before = {p.name: p.read_bytes() for p in theirs.iterdir()}
+        lines: list[str] = []
+
+        # Copy: the record is the source's, under this serial's id, and it names where it came from. The status,
+        # the seed, the description, the sample line and the candidates are the source's.
+        record = casting.copy_voice(SLUG, "narrator", SOURCE, "narrator", seed=4001, note="one narrator for every story",
+                                    log=lines.append)
+        self.assertEqual(record, lib.load_yaml(ours / "narrator.yaml"))
+        source = lib.load_yaml(theirs / "narrator.yaml")
+        for key in ("status", "source", "instruct", "sample_text", "seed", "candidates", "chosen", "created_at"):
+            self.assertEqual(record[key], source[key], key)
+        self.assertEqual((record["id"], record["character_id"], record["status"], record["seed"]),
+                         ("narrator", None, "approved", 4001))
+        self.assertEqual((record["copied_from"]["slug"], record["copied_from"]["id"]), (SOURCE, "narrator"))
+        self.assertNotIn("engine", record)
+        self.assertEqual(lines, [f"narrator: now the voice of narrator in {SOURCE}, seed 4001, status approved"])
+
+        # The clip a render clones is the source's, byte for byte, and so is the Drama 3 voice file, which the
+        # record names as this serial's.
+        self.assertEqual((record["clip"], (ours / "narrator.flac").read_bytes()), ("narrator.flac", b"their narrator"))
+        self.assertEqual((ours / "narrator.safetensors").read_bytes(), b"their drama 3 voice")
+        self.assertEqual((record["drama3_voice"], record["comfy_voice"]),
+                         ("narrator.safetensors", f"{SLUG}/narrator.safetensors"))
+
+        # The voice the serial had is an earlier round, with the reason. The source's earlier rounds stay there.
+        [old] = record["history"]
+        self.assertEqual((old["seed"], old["status"], old["engine"], old["instruct"], old["why_replaced"]),
+                         (1000, "auto", "breeze", "A friendly baritone.", "one narrator for every story"))
+        self.assertNotIn("copied_from", old)
+        self.assertEqual(lib.load_serial(SLUG)["narrator_voice_id"], "narrator")
+        self.assertEqual({p.name: p.read_bytes() for p in theirs.iterdir()}, before)
+
+        # A second copy of the same voice leaves the record as it is, also a status that was set here since.
+        lib.save_yaml(ours / "narrator.yaml", {**record, "status": "review"})
+        again = casting.copy_voice(SLUG, "narrator", SOURCE, "narrator", log=lines.append)
+        self.assertEqual(again, {**record, "status": "review"})
+        self.assertEqual(lines[-1], f"narrator: has the voice of narrator in {SOURCE} already, seed 4001")
+
+        # After a recast in the source, a copy files the new voice, and the copy before it is an earlier round
+        # that still names its source. Without a reason of AJ's, the round says what replaced it.
+        (theirs / "narrator.flac").write_bytes(b"their new narrator")
+        lib.save_yaml(theirs / "narrator.yaml", {**source, "seed": 5002, "created_at": "2026-12-01T10:00:00+00:00"})
+        newer = casting.copy_voice(SLUG, "narrator", SOURCE, "narrator", log=lines.append)
+        self.assertEqual((newer["seed"], (ours / "narrator.flac").read_bytes()), (5002, b"their new narrator"))
+        self.assertEqual([(h["seed"], h.get("copied_from", {}).get("slug")) for h in newer["history"]],
+                         [(1000, None), (4001, SOURCE)])
+        self.assertEqual(newer["history"][1]["why_replaced"], f"replaced by the voice of narrator in {SOURCE}")
+
+    def test_a_copy_gives_a_character_or_a_serial_without_a_narrator_its_voice(self):
+        import contextlib
+        import io
+        from serial_audio import cli
+        self.source_serial()
+        ours = lib.serial_dir(SLUG) / "voices"
+
+        # A character: the record is the character's, the bible points at it with the source's status, and a
+        # voice the character didn't have leaves no earlier round.
+        record = casting.copy_voice(SLUG, "ann", SOURCE, "keeper", log=lambda *_: None)
+        self.assertEqual((record["id"], record["character_id"], record["clip"], record["engine"], record["asr"]),
+                         ("ann", "ann", "ann.wav", "breeze", "parakeet"))
+        self.assertNotIn("history", record)
+        self.assertNotIn("drama3_voice", record)
+        self.assertEqual((ours / "ann.wav").read_bytes(), b"keeper 7001")
+        ann = lib.load_bible(SLUG)["characters"]["ann"]
+        self.assertEqual((ann["voice_id"], ann["voice_status"]), ("ann", "auto"))
+
+        # Another voice of the same serial, through the command, whose --voice names it.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["copy-voice", SLUG, "meredith", "--from", SLUG, "--voice", "ann"]), 0)
+        self.assertIn(f"meredith: now the voice of ann in {SLUG}, seed 7001, status auto", out.getvalue())
+        mine = lib.load_yaml(ours / "meredith.yaml")
+        self.assertEqual((mine["copied_from"]["slug"], mine["copied_from"]["id"], (ours / "meredith.wav").read_bytes()),
+                         (SLUG, "ann", b"keeper 7001"))
+        self.assertEqual(lib.load_bible(SLUG)["characters"]["meredith"]["voice_id"], "meredith")
+
+        # A serial without a narrator voice gets one, so a cast for everyone no longer designs a narrator.
+        serial = lib.load_serial(SLUG)
+        lib.save_serial(SLUG, {**serial, "narrator_voice_id": ""})
+        self.assertTrue(casting.needs_narrator(lib.load_serial(SLUG)))
+        casting.copy_voice(SLUG, "narrator", SOURCE, "narrator", log=lambda *_: None)
+        self.assertEqual(lib.load_serial(SLUG)["narrator_voice_id"], "narrator")
+        self.assertFalse(casting.needs_narrator(lib.load_serial(SLUG)))
+
+        # The character who narrates a serial becomes its narrator voice when the serial has none.
+        lib.save_serial(SLUG, {**serial, "narrator_voice_id": "",
+                               "narration": {"point_of_view": "first_person", "narrator_character_id": "ann"}})
+        (ours / "ann.yaml").unlink()
+        casting.copy_voice(SLUG, "ann", SOURCE, "keeper", log=lambda *_: None)
+        self.assertEqual(lib.load_serial(SLUG)["narrator_voice_id"], "ann")
+
+    def test_a_copy_that_cannot_be_made_files_nothing(self):
+        import contextlib
+        import io
+        from serial_audio import cli
+        theirs = self.source_serial()
+        ours = lib.serial_dir(SLUG) / "voices"
+        before = sorted(p.name for p in ours.iterdir())
+
+        def refused(*args, **kwargs):
+            with self.assertRaises(ValueError) as raised:
+                casting.copy_voice(*args, log=lambda *_: None, **kwargs)
+            return str(raised.exception)
+
+        # The source has no such voice, or no such serial is in the library.
+        self.assertEqual(refused(SLUG, "ann", SOURCE, "nobody"), f"{SOURCE} has no voice nobody")
+        self.assertEqual(refused(SLUG, "ann", "no-such-serial", "narrator"), "no-such-serial has no voice narrator")
+        # The voice was filed from another seed since it was chosen.
+        self.assertEqual(refused(SLUG, "ann", SOURCE, "keeper", seed=7000),
+                         f"keeper of {SOURCE} is filed from seed 7001 now, not from seed 7000")
+        # The id is not a character of the serial, or it is the voice itself.
+        self.assertEqual(refused(SLUG, "nobody", SOURCE, "keeper"), f"{SLUG} has no character nobody")
+        self.assertEqual(refused(SOURCE, "keeper", SOURCE, "keeper"), f"keeper of {SOURCE} can't be copied to itself")
+        # A character narrates the serial, so a narrator voice beside that character's would split the two.
+        serial = lib.load_serial(SLUG)
+        lib.save_serial(SLUG, {**serial, "narration": {"point_of_view": "first_person", "narrator_character_id": "ann"}})
+        self.assertEqual(refused(SLUG, "narrator", SOURCE, "narrator"),
+                         f"ann narrates {SLUG}, so copy the voice to that character")
+        lib.save_serial(SLUG, serial)
+        # The source's bible lists the voice's character without a voice, as after a reset of the bible, so its
+        # next cast for everyone files the voice again, and no wait keeps that cast from the copy. The same holds
+        # for the narrator of a source that needs one. With the voice in the bible the copy is made.
+        keeper = {"name": "Keeper", "importance": "major", "speaks": True, "voice_id": ""}
+        lib.save_bible(SOURCE, {"characters": {"keeper": keeper}, "pronunciations": {}})
+        again = "so the next cast there files the voice again. Copy it after that cast"
+        self.assertEqual(refused(SLUG, "ann", SOURCE, "keeper"),
+                         f"the bible of {SOURCE} doesn't give keeper its voice, {again}")
+        theirs_serial = lib.load_serial(SOURCE)
+        lib.save_serial(SOURCE, {**theirs_serial, "narrator_voice_id": ""})
+        self.assertEqual(refused(SLUG, "ann", SOURCE, "narrator"),
+                         f"the bible of {SOURCE} doesn't give narrator its voice, {again}")
+        lib.save_serial(SOURCE, theirs_serial)
+        lib.save_bible(SOURCE, {"characters": {"keeper": {**keeper, "voice_id": "keeper"}}, "pronunciations": {}})
+        self.assertEqual(casting.copy_voice(SLUG, "ann", SOURCE, "keeper", log=lambda *_: None)["seed"], 7001)
+        (ours / "ann.yaml").unlink()
+        (ours / "ann.wav").unlink()
+        bible = lib.load_bible(SLUG)
+        bible["characters"]["ann"]["voice_id"] = ""
+        bible["characters"]["ann"].pop("voice_status")
+        lib.save_bible(SLUG, bible)
+        # The source's record names a clip that is gone.
+        (theirs / "keeper.wav").unlink()
+        with self.assertRaises(FileNotFoundError):
+            casting.copy_voice(SLUG, "ann", SOURCE, "keeper", log=lambda *_: None)
+
+        # The command answers 1 with the reason, and none of these wrote a file or a voice into the bible.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(["copy-voice", SLUG, "nobody", "--from", SOURCE]), 1)
+        self.assertEqual(err.getvalue().strip(), f"copy-voice: {SOURCE} has no voice nobody")
+        self.assertEqual(sorted(p.name for p in ours.iterdir()), before)
+        self.assertEqual(lib.load_bible(SLUG)["characters"]["ann"]["voice_id"], "")
+
+    def test_a_pick_keeps_where_a_copied_voice_came_from(self):
+        self.source_serial()
+        ours = self.own_narrator()
+        casting.copy_voice(SLUG, "ann", SOURCE, "keeper", log=lambda *_: None)
+
+        # Another candidate of the copied round is filed from the source's candidates, and the record still
+        # names the serial the round came from.
+        picked = casting.pick_voice(SLUG, "ann", seed=7000)
+        self.assertEqual((picked["seed"], picked["status"], picked["copied_from"]["slug"], picked["asr"]),
+                         (7000, "approved", SOURCE, "parakeet"))
+        self.assertEqual((ours / "ann.wav").read_bytes(), b"keeper 7000")
+        self.assertEqual(lib.load_bible(SLUG)["characters"]["ann"]["voice_status"], "approved")
+
+        # A recast after the copy keeps the copied round among the earlier ones with its source, and a pick of
+        # that round brings the mark back.
+        with mock.patch.object(asr, "records", heard_for(8001)):
+            [recast] = casting.cast(SLUG, only=["ann"], candidates=2, seed0=8000, engine="breeze", asr="parakeet",
+                                    recast=True, log=lambda *_: None)
+        self.assertNotIn("copied_from", recast)
+        self.assertEqual([(h["seed"], h["copied_from"]["slug"]) for h in recast["history"]], [(7000, SOURCE)])
+        back = casting.pick_voice(SLUG, "ann", seed=7001)
+        self.assertEqual((back["seed"], back["copied_from"]["id"]), (7001, "keeper"))
+        self.assertEqual([(h["seed"], "copied_from" in h) for h in back["history"]], [(recast["seed"], False)])
+
+    def test_a_pick_of_an_earlier_round_names_the_round(self):
+        # Setup: meredith's own voice is filed from seed 1001, and the voice that is copied over it has a
+        # candidate of that seed too, as first casts have in every serial.
+        self.cast(good_seed=1001)
+        ours = lib.serial_dir(SLUG) / "voices"
+        own = (ours / "meredith.wav").read_bytes()
+        self.source_serial(seeds=(1000, 1001))
+        copied = casting.copy_voice(SLUG, "meredith", SOURCE, "keeper", log=lambda *_: None)
+        [old] = copied["history"]
+        self.assertEqual((copied["seed"], old["seed"], (ours / "meredith.wav").read_bytes()),
+                         (1001, 1001, b"keeper 1001"))
+
+        # A pick by seed alone takes the current round's candidate, as it did.
+        first = casting.pick_voice(SLUG, "meredith", seed=1000, approve=False)
+        self.assertEqual((first["seed"], first["copied_from"]["slug"], (ours / "meredith.wav").read_bytes()),
+                         (1000, SOURCE, b"keeper 1000"))
+
+        # A pick that names the earlier round by the time it was replaced files that round's candidate, so the
+        # voice the copy replaced comes back. The copied round is then the earlier one.
+        back = casting.pick_voice(SLUG, "meredith", seed=1001, replaced_at=old["replaced_at"])
+        self.assertEqual((back["seed"], back["engine"], (ours / "meredith.wav").read_bytes()), (1001, "breeze", own))
+        self.assertNotIn("copied_from", back)
+        [round_] = back["history"]
+        self.assertEqual((round_["seed"], round_["copied_from"]["slug"]), (1000, SOURCE))
+
+        # A time that no earlier round has, and a seed that the named round doesn't have, are refused, and the
+        # voice stays as it was.
+        for seed, at in ((1001, "2020-01-01T00:00:00+00:00"), (9, round_["replaced_at"])):
+            with self.assertRaises(ValueError) as raised:
+                casting.pick_voice(SLUG, "meredith", seed=seed, replaced_at=at)
+            self.assertIn(f"no earlier round that was replaced at {at} with a candidate of seed {seed}",
+                          str(raised.exception))
+        self.assertEqual(lib.load_yaml(ours / "meredith.yaml"), back)
+
+    def test_a_pick_files_a_candidate_that_the_record_does_not_list(self):
+        from serial_audio.web import exchange
+        # Setup: the narrator's record lists the round of seed 1000 alone. A cast on a Mac designed a candidate of
+        # seed 8000 that no record kept, and only the mirror holds its clip, in a file that is a month old.
+        ours = self.own_narrator()
+        mirror = Path(self.tmp.name) / "mirror"
+        lost = f"/Users/nobody/serial-audio/output/breeze/cast/{SLUG}/narrator_s8000.wav"
+        (mirror / mirror_rel(lost)).parent.mkdir(parents=True)
+        (mirror / mirror_rel(lost)).write_bytes(b"the lost narrator")
+        month_ago = time.time() - 30 * 86400
+        os.utime(mirror / mirror_rel(lost), (month_ago, month_ago))
+        first = Path(self.tmp.name) / "narrator_s1000.wav"
+        first.write_bytes(b"our narrator")
+        before = lib.load_yaml(ours / "narrator.yaml")
+        before["candidates"][0]["clip"] = str(first)
+        lib.save_yaml(ours / "narrator.yaml", before)
+
+        with mock.patch.object(machine, "MEDIA_MIRROR", mirror):
+            # A path that is not a Breeze candidate of this voice and seed in this serial is refused, and so is a
+            # path that is not absolute or that climbs, and a clip with a round or without a seed. The voice stays
+            # as it was.
+            for seed, at, clip in ((8001, None, lost), (8000, None, lost.replace(SLUG, SOURCE)),
+                                   (8000, None, lost.replace("narrator_", "meredith_")),
+                                   (8000, None, lost.replace("/breeze/", "/drama3/")),
+                                   (8000, None, lost.replace(".wav", ".flac")),
+                                   (8000, None, lost.lstrip("/")), (8000, None, lost.replace("/output/", "/../output/")),
+                                   (8000, "2026-11-10T10:00:00+00:00", lost), (None, None, lost)):
+                with self.assertRaises(ValueError, msg=(seed, at, clip)):
+                    casting.pick_voice(SLUG, "narrator", seed=seed, replaced_at=at, clip=clip)
+            self.assertEqual((lib.load_yaml(ours / "narrator.yaml"), (ours / "narrator.wav").read_bytes()),
+                             (before, b"our narrator"))
+
+            # A serial that has no brief for the voice is refused, because nothing says which line the clip says.
+            # The brief a cast designs from is the one in _briefs.yaml, and the record here has another, as the
+            # record of a voice copied from another serial has.
+            briefs = lib.load_yaml(ours / "_briefs.yaml", {}) or {}
+            briefs.pop("narrator", None)
+            lib.save_yaml(ours / "_briefs.yaml", briefs)
+            with self.assertRaises(ValueError) as raised:
+                casting.pick_voice(SLUG, "narrator", seed=8000, clip=lost)
+            self.assertIn("has no brief for narrator", str(raised.exception))
+            self.assertEqual(lib.load_yaml(ours / "narrator.yaml"), before)
+            lib.save_yaml(ours / "_briefs.yaml", {**briefs, "narrator": {
+                "id": "narrator", "instruct": "A dry tenor.", "sample_text": "The door stood open."}})
+
+            # A candidate that neither this machine nor the mirror holds is refused too.
+            with self.assertRaises(FileNotFoundError):
+                casting.pick_voice(SLUG, "narrator", seed=8000, clip=lost.replace("s8000", "s8000_2"))
+            self.assertEqual(lib.load_yaml(ours / "narrator.yaml"), before)
+
+            # The pick files the clip as a round of its own, with the description and the sample line of the
+            # serial's brief for the voice, and the voice it replaces becomes the earlier round.
+            picked = casting.pick_voice(SLUG, "narrator", seed=8000, clip=lost)
+            self.assertEqual((ours / "narrator.wav").read_bytes(), b"the lost narrator")
+            self.assertEqual((picked["seed"], picked["status"], picked["engine"], picked["candidates"], picked["chosen"]),
+                             (8000, "approved", "breeze", [{"seed": 8000, "clip": lost}], 0))
+            self.assertEqual((picked["instruct"], picked["sample_text"]), ("A dry tenor.", "The door stood open."))
+            [old] = picked["history"]
+            self.assertEqual((old["seed"], old["candidates"], old["why_replaced"]),
+                             (1000, before["candidates"], "re-filed seed 8000 from a cast the record did not keep"))
+            self.assertEqual(lib.load_yaml(ours / "narrator.yaml"), picked)
+
+            # The record names the clip by its path on the node, so the prune of the mirror keeps the file. The
+            # pick dated the file as of now first, so a prune that read the records before the pick saved its
+            # record keeps the file as a young one.
+            self.assertIn(lost, exchange.named_media(lib.serial_dir(SLUG)))
+            self.assertGreater((mirror / mirror_rel(lost)).stat().st_mtime, time.time() - 60)
+
+            # The record now lists the clip, so a second pick of it by its path is refused, and the candidate is
+            # picked by its seed from then on.
+            with self.assertRaises(ValueError) as raised:
+                casting.pick_voice(SLUG, "narrator", seed=8000, clip=lost)
+            self.assertIn("so pick that candidate by its seed", str(raised.exception))
+            self.assertEqual(lib.load_yaml(ours / "narrator.yaml"), picked)
+
+            # The voices list prints a candidate that no casting check scored.
+            from serial_audio import cli
+            shown = io.StringIO()
+            with contextlib.redirect_stdout(shown):
+                self.assertEqual(cli.main(["voices", SLUG, "-v"]), 0)
+            self.assertIn("narrator: approved seed 8000  clip voices/narrator.wav", shown.getvalue())
+            self.assertIn("* seed 8000\n", shown.getvalue())
+
+            # The voice that was replaced comes back by its round, as after any other pick.
+            back = casting.pick_voice(SLUG, "narrator", seed=1000, replaced_at=old["replaced_at"], approve=False)
+            self.assertEqual((back["seed"], [h["seed"] for h in back["history"]], (ours / "narrator.wav").read_bytes()),
+                             (1000, [8000], b"our narrator"))
+
+        # A node gives a second file of a seed a number, and the folders of a Windows path count the same.
+        windows = chr(92).join(["D:", "comfy", "output", "breeze", "cast", SLUG, "narrator_s8000_3.wav"])
+        self.assertTrue(casting.is_candidate(SLUG, "narrator", 8000, windows))
+        self.assertFalse(casting.is_candidate(SLUG, "narrator", 800, windows))
+
+    def test_a_first_person_narrator_the_text_does_not_name_is_cast_once(self):
+        from serial_audio.web import views
+        # Setup: a character narrates the serial, and the text gives no name, so the bible has it under the
+        # narrator's id. Its voice is filed as the serial's narrator voice, and the bible entry has none.
+        ours = self.own_narrator()
+        serial = {**lib.load_serial(SLUG), "narration": {"point_of_view": "first_person",
+                                                         "narrator_character_id": "narrator"}}
+        lib.save_serial(SLUG, serial)
+        bible = lib.load_bible(SLUG)
+        bible["characters"]["narrator"] = {**bible["characters"]["ann"], "name": "the narrator"}
+        lib.save_bible(SLUG, bible)
+
+        # The narrator has a voice, so a cast for everyone leaves it, also when it is named without a recast, and
+        # the Cast tab doesn't list it among the characters without one.
+        self.assertTrue(casting.has_voice(serial, "narrator", bible["characters"]["narrator"]))
+        self.assertEqual(casting.characters_needing_voices(serial, bible), ["meredith", "ann"])
+        self.assertEqual(casting.characters_needing_voices(serial, bible, ["narrator"]), [])
+        self.assertEqual(casting.deferred_characters(serial, {**bible, "characters": {
+            "narrator": {**bible["characters"]["narrator"], "speaks": False}}}), [])
+        shown = views.voices(SLUG)
+        self.assertEqual(([u["id"] for u in shown["uncast"]], shown["narrator_open"]), (["meredith", "ann"], False))
+
+        # A recast of the narrator still designs it, and keeps the voice it replaces.
+        briefs = lib.load_yaml(ours / "_briefs.yaml")
+        lib.save_yaml(ours / "_briefs.yaml", {**briefs, "narrator": {**BRIEF, "id": "narrator"}})
+        with mock.patch.object(asr, "records", heard_for(3001)):
+            [record] = casting.cast(SLUG, only=["narrator"], candidates=2, seed0=3000, engine="breeze",
+                                    asr="parakeet", recast=True, log=lambda *_: None)
+        self.assertEqual((record["seed"], [h["seed"] for h in record["history"]]), (3001, [1000]))
+        self.assertEqual(lib.load_serial(SLUG)["narrator_voice_id"], "narrator")
+
+        # A serial of that kind without a narrator voice has its narrator cast with everyone, once.
+        lib.save_serial(SLUG, {**serial, "narrator_voice_id": ""})
+        self.assertEqual(casting.characters_needing_voices(lib.load_serial(SLUG), bible), ["meredith", "ann", "narrator"])
+        self.assertTrue(views.voices(SLUG)["narrator_open"])
 
 
 OPTIONS_SCRIPT = [{"speaker": "narrator", "text": "Chapter One.", "direction": ""},

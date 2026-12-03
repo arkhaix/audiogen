@@ -64,7 +64,7 @@ def needs(job: dict, other: dict) -> bool:
     * A look pass, a screenplay, a render and a take check need a character pass on a chapter of theirs. One of
       the two that names no chapter counts as working on every chapter.
     * A render and a take check need a cast, unless it only writes briefs or follows the pass of a chapter after
-      theirs. They need a voice pick and a voice effect.
+      theirs. They need a voice pick, a voice copy and a voice effect.
     * A screenplay, a render and a take check need a say-as.
     * A render and a take check need their chapter's screenplay, and a take check its chapter's render.
     * A job that reads the bible needs a reset of it.
@@ -96,7 +96,7 @@ def needs(job: dict, other: dict) -> bool:
         first = _meta(other).get("from_chapter")
         return (kind in VOICE_READERS and not _meta(other).get("dry_run")
                 and not (isinstance(first, int) and bool(mine) and max(mine) < first))
-    if made in ("pick-voice", "voice-effect"):
+    if made in ("pick-voice", "copy-voice", "voice-effect"):
         return kind in VOICE_READERS
     if made == "say-as":
         return kind in CHAPTER_KINDS

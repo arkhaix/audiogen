@@ -10,7 +10,10 @@ hears no file: it loads the models of the blocks other than asr and signal and g
 the int8 export from the k2-fsa asr-models release: encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx and
 tokens.txt. vad, speaker, asr2 and phone name the folders that
 hold VAD_FILES, SPEAKER_FILES, ASR2_FILES and PHONE_FILES. A block whose folder the job doesn't name, or whose model doesn't
-load, is left out.
+load, is left out. A job with "at_once": <n> hears up to n files at the same time through the same models, while
+their audio together stays within AT_ONCE_SECONDS. A longer file is heard alone, and a file is heard only after
+every file before it has gone in. Without "at_once" the child hears one file at a time. With the same threads the
+evidence of a file is the same either way.
 
 Each file gives one JSON line on stdout, in order: {"index": i, ...} with "text", "tokens", "starts", "durations" and
 "logprobs" for asr, and a block under its own name for each of the others, or {"index": i, "error": "..."}. tokens
@@ -43,6 +46,7 @@ import socket
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 RATE = 16000
@@ -69,6 +73,9 @@ VAD_MIN_SPEECH = 0.05
 VAD_WINDOW = 512
 # so the detector closes a segment that runs to the end of the file
 VAD_PAD = 0.5
+# the most audio, in seconds, that the files heard at the same time have together, which bounds the models' memory.
+# A file longer than this is heard alone
+AT_ONCE_SECONDS = 60
 
 
 def emit(record: dict) -> None:
@@ -320,13 +327,43 @@ def run(job: dict, emit, cache: dict | None = None) -> int:
 
     # Hear and measure
     files = job.get("files") or []
-    for i, path in enumerate(files):
+    room = threading.Condition()
+    turn, in_hand = [0], [0]
+
+    def file_record(i: int) -> dict:
+        x, sr, length, failed = None, 0, 0, None
         try:
-            x, sr = load(path)
-            record = {"index": i, **gather(found, blocks, x, sr, take_measure)}
+            x, sr = load(files[i])
+            length = int(1000 * len(x) / sr)
         except Exception as e:
-            record = {"index": i, "error": f"{type(e).__name__}: {e}"}
-        emit(record)
+            failed = {"index": i, "error": f"{type(e).__name__}: {e}"}
+        # the records leave in the files' order, so a file goes in only after every file before it
+        with room:
+            room.wait_for(lambda: turn[0] == i and (not in_hand[0] or in_hand[0] + length <= 1000 * AT_ONCE_SECONDS))
+            turn[0] += 1
+            in_hand[0] += length
+            room.notify_all()
+        try:
+            return failed or {"index": i, **gather(found, blocks, x, sr, take_measure)}
+        except Exception as e:
+            return {"index": i, "error": f"{type(e).__name__}: {e}"}
+        finally:
+            with room:
+                in_hand[0] -= length
+                room.notify_all()
+
+    at_once = min(int(job.get("at_once") or 1), len(files))
+    if at_once > 1:
+        pool = ThreadPoolExecutor(max_workers=at_once)
+        try:
+            for record in pool.map(file_record, range(len(files))):
+                emit(record)
+        finally:
+            # a client that left gets no more files heard for it
+            pool.shutdown(wait=True, cancel_futures=True)
+    else:
+        for i in range(len(files)):
+            emit(file_record(i))
     emit({"done": len(files), "seconds": round(time.time() - start, 2)})
     return 0
 

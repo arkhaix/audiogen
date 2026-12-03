@@ -10,6 +10,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
 import wave
 from contextlib import redirect_stdout
@@ -355,6 +358,153 @@ class ParakeetPipeTest(unittest.TestCase):
                 summary = check_after_render("s", 1, comfy_url="", log=lambda *_: None)
             self.assertIn("BrokenPipeError", summary["skipped"])
             self.assertEqual(lib.load_chapter("s", 1)[0]["render"]["check"], summary)
+
+
+def until(condition, within: float = 10.0) -> bool:
+    """Whether condition() came true within the seconds given."""
+    end = time.time() + within
+    while not condition():
+        if time.time() > end:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+class AtOnceTest(unittest.TestCase):
+    """parakeet_asr.run on a job's files, with the models and the hearing replaced. A file's record holds its
+    path as the text."""
+
+    def run_job(self, job: dict, load, emit=None, gather=None) -> list[dict]:
+        out: list[dict] = []
+        with mock.patch.dict(sys.modules, {"take_measure": types.SimpleNamespace()}), \
+                mock.patch.object(sys, "path", list(sys.path)), \
+                mock.patch.object(parakeet_asr, "models", lambda *a, **k: {}), \
+                mock.patch.object(parakeet_asr, "load", load), \
+                mock.patch.object(parakeet_asr, "gather", gather or (lambda found, blocks, x, sr, tm: {"text": x})):
+            parakeet_asr.run({"blocks": [], **job}, emit or out.append)
+        return out
+
+    def test_files_are_heard_at_the_same_time_and_their_lines_come_in_order(self):
+        # Each load waits until three loads are inside it, so one file at a time would never get through. The
+        # first file is the last to finish, and its line still comes first.
+        inside = threading.Barrier(3, timeout=10)
+
+        def load(path):
+            inside.wait()
+            if path == "a.wav":
+                time.sleep(0.05)
+            return path, 16000
+
+        out = self.run_job({"files": ["a.wav", "b.wav", "c.wav"], "at_once": 3}, load)
+        self.assertEqual(out[:3], [{"index": 0, "text": "a.wav"}, {"index": 1, "text": "b.wav"},
+                                   {"index": 2, "text": "c.wav"}])
+        self.assertEqual(out[3]["done"], 3)
+
+    def test_a_job_hears_as_many_files_at_once_as_it_says_and_one_without_saying(self):
+        lock, running, most = threading.Lock(), [0], [0]
+
+        def load(path):
+            with lock:
+                running[0] += 1
+                most[0] = max(most[0], running[0])
+            time.sleep(0.05)
+            with lock:
+                running[0] -= 1
+            return path, 16000
+
+        # A job that doesn't say hears one file at a time, as before.
+        files = [f"f{i}.wav" for i in range(6)]
+        out = self.run_job({"files": files}, load)
+        self.assertEqual(([r.get("text") for r in out[:6]], most[0]), (files, 1))
+
+        # A job that says two never has three files in hand.
+        most[0] = 0
+        out = self.run_job({"files": files, "at_once": 2}, load)
+        self.assertEqual(([r.get("text") for r in out[:6]], most[0]), (files, 2))
+
+    def test_the_audio_heard_at_the_same_time_stays_within_the_limit(self):
+        # A file is named by its seconds of audio, and the hearing notes how much audio is in hand at once.
+        lock, in_hand, most = threading.Lock(), [0], [0]
+
+        def load(path):
+            return range(int(path)), 1
+
+        def gather(found, blocks, x, sr, tm):
+            with lock:
+                in_hand[0] += len(x)
+                most[0] = max(most[0], in_hand[0])
+            time.sleep(0.05)
+            with lock:
+                in_hand[0] -= len(x)
+            return {"text": str(len(x))}
+
+        # Three files of 20 s fit the limit together, and a file of 40 s waits for room.
+        self.assertEqual(parakeet_asr.AT_ONCE_SECONDS, 60)
+        files = ["20", "20", "20", "40", "40", "10"]
+        out = self.run_job({"files": files, "at_once": 4}, load, gather=gather)
+        self.assertEqual([r.get("text") for r in out[:6]], files)
+        self.assertTrue(20 < most[0] <= 60, most[0])
+
+        # A file over the limit is heard, with nothing beside it.
+        most[0] = 0
+        files = ["20", "90", "20", "20"]
+        out = self.run_job({"files": files, "at_once": 4}, load, gather=gather)
+        self.assertEqual(([r.get("text") for r in out[:4]], most[0]), (files, 90))
+
+    def test_a_long_file_does_not_wait_behind_the_short_files_after_it(self):
+        # The second file doesn't fit beside the first, and the eight after it would each fit. They wait for it,
+        # so its record and theirs don't come at the end of the job.
+        started: list[str] = []
+
+        def load(path):
+            return range(int(path.split("-")[0])), 1
+
+        def gather(found, blocks, x, sr, tm):
+            started.append(len(x))
+            time.sleep(0.05)
+            return {"text": str(len(x))}
+
+        files = ["30-a", "50-b"] + [f"10-{n}" for n in range(8)]
+        out = self.run_job({"files": files, "at_once": 4}, load, gather=gather)
+        self.assertEqual([r.get("text") for r in out[:10]], ["30", "50"] + ["10"] * 8)
+        self.assertEqual(started[:2], [30, 50])
+
+        # A file that can't be read takes its turn too, and the files after it are heard.
+        def unreadable(path):
+            if path == "50-b":
+                raise ValueError("bad file")
+            return load(path)
+
+        out = self.run_job({"files": files, "at_once": 4}, unreadable, gather=gather)
+        self.assertEqual([r.get("text", r.get("error")) for r in out[:10]], ["30", "ValueError: bad file"] + ["10"] * 8)
+
+    def test_a_file_that_fails_gives_its_error_and_the_others_are_heard(self):
+        def load(path):
+            if path == "b.wav":
+                raise ValueError("bad file")
+            return path, 16000
+
+        out = self.run_job({"files": ["a.wav", "b.wav", "c.wav"], "at_once": 3}, load)
+        self.assertEqual(out[:3], [{"index": 0, "text": "a.wav"}, {"index": 1, "error": "ValueError: bad file"},
+                                   {"index": 2, "text": "c.wav"}])
+
+    def test_a_client_that_left_gets_no_more_files_heard(self):
+        # The first line can't be sent. The files in hand are finished, and the files after them are not started.
+        loaded = []
+
+        def load(path):
+            loaded.append(path)
+            if path != "f0.wav":
+                time.sleep(0.2)
+            return path, 16000
+
+        def left(record):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        with self.assertRaises(BrokenPipeError):
+            self.run_job({"files": [f"f{i}.wav" for i in range(8)], "at_once": 2}, load, left)
+        self.assertLess(len(loaded), 5)
+        self.assertNotIn("f7.wav", loaded)
 
 
 LOOP = "Nobody nobody nobody nobody answered the door."
@@ -1156,6 +1306,164 @@ class RetakeTest(unittest.TestCase):
         self.assertIn(f"\nSIGNAL_V = {takecheck.SIGNAL_V}\n", source)
 
 
+class AheadTest(unittest.TestCase):
+    """takecheck.Ahead, and what the check does with its entries, with a fake recognizer that hears the text each
+    take file holds. The recognizer waits inside a file while self.gate is clear, and can't hear a file that holds
+    "#broken"."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+        self.engine, self.runs, self.serves, self.problems = "parakeet", True, True, {}
+        self.heard: list[str] = []
+        self.logs: list[str] = []
+        self.gate = threading.Event()
+        self.gate.set()
+        self.addCleanup(self.gate.set)
+
+        def hears(files, *, engine, comfy_url):
+            for i, f in enumerate(files):
+                self.heard.append(Path(f).name)
+                self.gate.wait(10)
+                text = Path(f).read_text(encoding="utf-8")
+                if text == "#broken":
+                    raise ComfyError(f"Parakeet could not transcribe {f}")
+                yield i, record(text)
+
+        def ready(engine, comfy_url):
+            if not self.runs:
+                raise ComfyError("sherpa-onnx is missing from the audio Python")
+
+        for p in (mock.patch.object(takecheck, "records", hears),
+                  mock.patch.object(takecheck, "check_ready", ready),
+                  mock.patch.object(takecheck, "choose", lambda *a, **k: self.engine),
+                  mock.patch.object(takecheck, "served", lambda: self.serves),
+                  mock.patch.object(takecheck, "model_problems", lambda: self.problems)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.takes = {str(n): self.take(n, text) for n, text in enumerate((LINES[0]["text"], LOOP, "A third take."))}
+        self.check = dict(engine="parakeet", comfy_url="", log=self.logs.append)
+
+    def take(self, line: int, heard: str) -> dict:
+        file = self.folder / f"l{line:04d}.wav"
+        file.write_text(heard, encoding="utf-8")
+        return {"key": f"k{line}", "file": str(file), "voice": "narrator", "seed": 5, "audio": f"a{line}"}
+
+    def ahead(self) -> takecheck.Ahead:
+        found = takecheck.hear_ahead("", self.logs.append)
+        self.addCleanup(found.finish)
+        return found
+
+    def test_it_hears_each_take_in_the_order_it_gets_them(self):
+        # The entries are the ones the check's own hearing gives for the same takes.
+        ahead = self.ahead()
+        for k in ("0", "1"):
+            ahead.add(k, self.takes[k])
+        self.assertTrue(until(lambda: len(ahead.found) == 2))
+        found = ahead.finish()
+        self.assertEqual(self.heard, ["l0000.wav", "l0001.wav"])
+        both = {k: self.takes[k] for k in ("0", "1")}
+        self.assertEqual(found, takecheck.hear(list(both.items()), "parakeet", "", self.logs.append))
+        self.assertFalse(ahead._thread.is_alive())
+
+        # The check hears neither take again, and judges them as it judges takes it heard itself.
+        self.heard.clear()
+        early = takecheck.check_entries(both, LINES, {}, early=found, **self.check)
+        self.assertEqual(self.heard, [])
+        self.assertEqual(early, takecheck.check_entries(both, LINES, {}, **self.check))
+        self.assertEqual((list(early), early["0"]["verdict"], early["1"]["verdict"]), (["0", "1"], "ok", "flagged"))
+
+    def test_an_entry_for_other_audio_or_from_another_recognizer_is_not_used(self):
+        both = {k: self.takes[k] for k in ("0", "1")}
+        found = takecheck.hear(list(both.items()), "parakeet", "", self.logs.append)
+
+        # Line 1 was made again since it was heard, so its entry is for audio the take no longer has.
+        self.heard.clear()
+        both["1"] = {**both["1"], "audio": "b1"}
+        got = takecheck.check_entries(both, LINES, {}, early=found, **self.check)
+        self.assertEqual(self.heard, ["l0001.wav"])
+        self.assertEqual((list(got), got["0"]["audio"], got["1"]["audio"]), (["0", "1"], "a0", "b1"))
+
+        # An entry that another recognizer wrote doesn't stand in for this one's hearing.
+        self.heard.clear()
+        other = {k: {**e, "asr": {**e["asr"], "engine": "qwen3"}} for k, e in found.items()}
+        takecheck.check_entries({"0": both["0"]}, LINES, {}, early=other, **self.check)
+        self.assertEqual(self.heard, ["l0000.wav"])
+
+    def test_a_take_made_again_with_the_audio_it_had_keeps_its_saved_blocks(self):
+        # take_check.json has an entry for the audio of line 0, with a block this machine doesn't gather.
+        phone = {"v": takecheck.EXTRA_V["phone"], "engine": "zipa", "phones": "x", "starts": [0.0]}
+        one = {"0": self.takes["0"]}
+        first = takecheck.hear(list(one.items()), "parakeet", "", self.logs.append)
+        takecheck.write_check(self.folder / takecheck.CHECK_FILE, {"takes": {"0": {**first["0"], "phone": phone}}})
+
+        # The thread's entry keeps the block, and the check gives what it gives when it hears the take itself.
+        ahead = takecheck.hear_ahead("", self.logs.append, self.folder)
+        self.addCleanup(ahead.finish)
+        ahead.add("0", self.takes["0"])
+        self.assertTrue(until(lambda: len(ahead.found) == 1))
+        found = ahead.finish()
+        self.assertEqual(found["0"]["phone"], phone)
+        self.heard.clear()
+        early = takecheck.check_entries(one, LINES, {}, early=found, folder=self.folder, **self.check)
+        self.assertEqual(self.heard, [])
+        self.assertEqual(early, takecheck.check_entries(one, LINES, {}, folder=self.folder, **self.check))
+        self.assertEqual(early["0"]["phone"], phone)
+
+    def test_finish_stops_after_the_take_that_is_being_heard(self):
+        # The recognizer is inside the first take when the caller finishes. That take is heard to its end, and the
+        # two behind it are left for the check.
+        self.gate.clear()
+        ahead = self.ahead()
+        for k in ("0", "1", "2"):
+            ahead.add(k, self.takes[k])
+        self.assertTrue(until(lambda: self.heard == ["l0000.wav"]))
+        done = threading.Thread(target=ahead.finish)
+        done.start()
+        self.assertTrue(until(ahead._stop.is_set))
+        self.gate.set()
+        done.join(10)
+        self.assertEqual((sorted(ahead.found), self.heard), (["0"], ["l0000.wav"]))
+
+        # A second finish gives the same entries.
+        self.assertEqual(sorted(ahead.finish()), ["0"])
+
+    def test_it_stops_at_a_take_it_cannot_hear_and_when_no_process_serves(self):
+        # The second take can't be heard. The first one's entry stands, the third is not tried, and nothing raises.
+        Path(self.takes["1"]["file"]).write_text("#broken", encoding="utf-8")
+        ahead = self.ahead()
+        for k in ("0", "1", "2"):
+            ahead.add(k, self.takes[k])
+        self.assertTrue(until(lambda: not ahead._thread.is_alive()))
+        self.assertEqual((sorted(ahead.finish()), self.heard), (["0"], ["l0000.wav", "l0001.wav"]))
+
+        # The serving process is gone by the time a take arrives, so the take is left for the check.
+        self.heard.clear()
+        ahead = self.ahead()
+        self.serves = False
+        ahead.add("0", self.takes["0"])
+        self.assertTrue(until(lambda: not ahead._thread.is_alive()))
+        self.assertEqual((ahead.finish(), self.heard), ({}, []))
+
+    def test_nothing_is_heard_ahead_where_the_check_cannot_run_beside_the_takes(self):
+        # Another recognizer, a Parakeet that can't run, and a machine where each hearing would load the models.
+        for change in ({"engine": "qwen3"}, {"runs": False}, {"serves": False}):
+            self.engine, self.runs, self.serves = "parakeet", True, True
+            for name, value in change.items():
+                setattr(self, name, value)
+            self.assertIsNone(takecheck.hear_ahead("", self.logs.append), change)
+        self.assertEqual(self.logs, [])
+
+        # A model that is left out is named once, before the first take.
+        self.engine, self.runs, self.serves = "parakeet", True, True
+        self.problems = {"phone": "the take check's phone model needs tokens.txt"}
+        ahead = self.ahead()
+        ahead.add("0", self.takes["0"])
+        self.assertTrue(until(lambda: len(ahead.found) == 1))
+        self.assertEqual(self.logs, ["   the take check's phone model needs tokens.txt, so it is left out"])
+
+
 SAVED_TAKE = 2_000_000_001
 LONGER_LOOP = "Nobody nobody nobody nobody nobody nobody nobody answered the door."
 
@@ -1315,6 +1623,53 @@ class RenderFlaggedTest(unittest.TestCase):
         self.render()
         self.assertEqual((self.asked, self.joined[1]), ([], self.seed_of_try(breeze.RETAKES + 1)))
         self.assertEqual(breeze.reusable_takes("s", 1, 1, "cpp"), (2, 2))
+
+    def test_a_render_hears_each_new_take_while_the_next_one_is_made(self):
+        # A process serves the recognizer, and breeze-server is the slower of the two: each take has been heard by
+        # the time the next one is asked for. Another seed makes both lines again.
+        real, before = breeze.CppServer.take, len(self.heard)
+        real_ahead, folders = takecheck.hear_ahead, []
+
+        def take(server, fields, wav, label, log):
+            self.assertTrue(until(lambda: len(self.heard) - before >= len(self.asked)))
+            return real(server, fields, wav, label, log)
+
+        def ahead(comfy_url, log, folder=None):
+            folders.append(folder)
+            return real_ahead(comfy_url, log, folder)
+
+        self.asked.clear()
+        with mock.patch.object(takecheck, "served", lambda: True), mock.patch.object(breeze.CppServer, "take", take), \
+                mock.patch.object(takecheck, "hear_ahead", ahead):
+            record = breeze.render_breeze("s", 1, seed=2, comfy_url="", log=self.logs.append)
+        self.assertEqual(folders, [self.chapter])
+
+        # Each new take was heard once, the check before the join found the ones heard by then, and both takes
+        # are judged as the lines they say.
+        self.assertEqual((record["generated_takes"], sorted(self.heard[before:])), (2, [0, 1]))
+        self.assertTrue(any(" heard while the takes were made" in line for line in self.logs), self.logs)
+        self.assertEqual((self.verdict(0), self.verdict(1), record["check"]["flagged"]), ("ok", "ok", []))
+        self.assertEqual(self.check_file()["takes"]["0"]["audio"], self.take(0)["audio"])
+        self.assertFalse([t for t in threading.enumerate() if t.name == "hear-ahead"])
+
+        # With the switch off the render starts no thread, and the check before the join hears both new takes.
+        before = len(self.heard)
+        with mock.patch.object(takecheck, "served", lambda: True), mock.patch.object(breeze, "HEAR_AHEAD", False), \
+                mock.patch.object(takecheck, "hear_ahead", side_effect=AssertionError("heard ahead")):
+            breeze.render_breeze("s", 1, seed=3, comfy_url="", log=self.logs.append)
+        self.assertEqual(self.heard[before:], [0, 1])
+
+        # A render whose second take fails stops its thread before it raises.
+        def fails(server, fields, wav, label, log):
+            if self.asked:
+                raise ComfyError("breeze-server answered 500")
+            return real(server, fields, wav, label, log)
+
+        self.asked.clear()
+        with mock.patch.object(takecheck, "served", lambda: True), mock.patch.object(breeze.CppServer, "take", fails):
+            with self.assertRaises(ComfyError):
+                breeze.render_breeze("s", 1, seed=4, comfy_url="", log=self.logs.append)
+        self.assertFalse([t for t in threading.enumerate() if t.name == "hear-ahead"])
 
     def test_the_join_job_gives_each_take_its_offset_its_cuts_and_its_gap(self):
         # Line 1 gets another speaker, whom the narrator's voice reads, and a soft direction, so its take is made
@@ -2254,6 +2609,15 @@ class ExtraBlocksTest(unittest.TestCase):
                                                   str(models / "moonshine-base-en-2026-02-27"),
                                                   str(models / "zipa-small-crctc-300k")])
 
+    def test_a_node_can_turn_hearing_ahead_off(self):
+        # A render hears ahead unless the node's settings say "0".
+        code = "from serial_audio import breeze; print(breeze.HEAR_AHEAD)"
+        env = {k: v for k, v in __import__("os").environ.items() if k != "SERIAL_AUDIO_HEAR_AHEAD"}
+        said = [subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                               env={**env, **more}, cwd=Path(__file__).resolve().parent.parent).stdout.strip()
+                for more in ({}, {"SERIAL_AUDIO_HEAR_AHEAD": "0"}, {"SERIAL_AUDIO_HEAR_AHEAD": "1"})]
+        self.assertEqual(said, ["True", "False", "True"])
+
     def test_the_child_is_asked_for_the_blocks_this_machine_can_gather(self):
         script = self.root / "child.py"
         script.write_text("import json, sys\njob = json.loads(sys.stdin.read())\n"
@@ -2267,11 +2631,11 @@ class ExtraBlocksTest(unittest.TestCase):
                 mock.patch.object(machine, "AUDIO_PYTHON", Path(sys.executable)), \
                 mock.patch.object(machine, "VAD_MODEL", vad), mock.patch.object(asr, "extra_blocks", lambda: {"vad"}):
             # A block this machine doesn't have the model for is left out, and the job names the folder of each
-            # block it asks for.
+            # block it asks for, the threads of each model and how many files to hear at the same time.
             got = list(asr.records([Path("a.wav")], engine="parakeet", comfy_url="",
                                    blocks=("asr", "signal", "vad", "speaker")))
-            self.assertEqual(got[0][1]["job"], {"threads": asr.PARAKEET_THREADS, "blocks": ["asr", "signal", "vad"],
-                                                "vad": str(vad)})
+            self.assertEqual(got[0][1]["job"], {"threads": asr.PARAKEET_THREADS, "at_once": asr.PARAKEET_AT_ONCE,
+                                                "blocks": ["asr", "signal", "vad"], "vad": str(vad)})
 
             # A hearing that asks for none of the other blocks doesn't try their models.
             with mock.patch.object(asr, "extra_blocks", mock.Mock(side_effect=AssertionError("tried the models"))):

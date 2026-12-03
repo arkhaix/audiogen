@@ -229,14 +229,18 @@ The `llm` node, and since 2026-11-13 a third `breeze` node, which makes a take i
     "SERIAL_AUDIO_AUDIO_PYTHON": "/home/aj/serial-audio/venv/bin/python",
     "SERIAL_AUDIO_BREEZE_HOME": "/home/aj/serial-audio/breeze-cpp",
     "SERIAL_AUDIO_PARAKEET_MODEL": "/home/aj/serial-audio/models/parakeet-tdt-0.6b-v2-int8",
-    "BREEZE_THREADS": "6"
+    "BREEZE_THREADS": "6",
+    "SERIAL_AUDIO_HEAR_AHEAD": "0"
   },
   "comfy_url": "http://127.0.0.1:8188"
 }
 ```
 
 Nothing answers on that ComfyUI address. `BREEZE_THREADS` is read by the patched breeze-server, and only when it
-can't start Vulkan and falls back to the CPU.
+can't start Vulkan and falls back to the CPU. `SERIAL_AUDIO_HEAR_AHEAD` is `0` since 2026-12-02, so a render here
+doesn't hear each take while breeze-server makes the next one. In scratch runs on 2026-12-01 the takes came out about
+5% slower beside the hearing, which is more than the check it saves (`DECISIONS.md`, "A render hears each take while
+the next one is made"). The check before the join hears every take then, eight files at once.
 
 ### Nomad
 
